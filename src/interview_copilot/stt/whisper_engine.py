@@ -73,6 +73,10 @@ class WhisperEngine(SttEngine):
     def is_available(self) -> bool:
         return self._model is not None
 
+    @property
+    def is_local(self) -> bool:
+        return True
+
     def set_initial_prompt(self, prompt: str | None) -> None:
         self._initial_prompt = prompt
 
@@ -143,20 +147,24 @@ class WhisperEngine(SttEngine):
                     f"rtf={rtf:.3f} speaker={speaker}"
                 )
 
+                # Judge each segment on its own metrics: one doubtful segment (a pause,
+                # a noisy stretch) must not throw away the rest of a long phrase.
+                kept = []
+                for s in segments:
+                    if s.avg_logprob < -1.0 or s.no_speech_prob > 0.6:
+                        logger.debug(
+                            f"Dropped hallucinated segment by metrics:"
+                            f" logprob={s.avg_logprob:.2f},"
+                            f" no_speech={s.no_speech_prob:.2f}"
+                        )
+                    else:
+                        kept.append(s)
+                segments = kept
+
                 if not segments:
                     return _blank(stt_duration)
 
                 avg_logprob = sum(s.avg_logprob for s in segments) / len(segments)
-                max_no_speech = max(s.no_speech_prob for s in segments)
-
-                if avg_logprob < -1.0 or max_no_speech > 0.6:
-                    logger.debug(
-                        f"Dropped hallucination by metrics:"
-                        f" logprob={avg_logprob:.2f},"
-                        f" no_speech={max_no_speech:.2f}"
-                    )
-                    return _blank(stt_duration)
-
                 texts = [s.text.strip() for s in segments]
                 full_text = " ".join(texts).strip()
 

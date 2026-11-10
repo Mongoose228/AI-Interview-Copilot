@@ -48,12 +48,17 @@ class SttWorker:
         p = self._p
         if p.queues.is_superseded(phrase):
             return
+        dual_path = isinstance(p.stt, DualPathSttEngine)
+        if not phrase.is_final and not dual_path and not p.stt.is_local:
+            # Partials are UI-only snapshots taken every few hundred ms: never
+            # send them to a cloud engine (billed per request, rate-limited).
+            return
         p._emit_status("Transcribing…")
         p.queues.stt_busy.set()
         try:
             if phrase.is_final:
                 transcript = p.stt.transcribe(phrase)
-            elif isinstance(p.stt, DualPathSttEngine):
+            elif dual_path:
                 # Partials are UI-only: use the fast provisional model, never the final engine.
                 transcript = p.stt.maybe_provisional(phrase)
             else:

@@ -96,6 +96,11 @@ class SileroVAD:
         # State for phrase buffering
         self._phrase_buffer = []
         self._phrase_duration_ms = 0
+        # Voiced time only (frames at/above threshold): pre-roll and trailing
+        # silence must not count towards VAD_MIN_SPEECH_MS.
+        self._speech_ms = 0.0
+        # True for the remainder of an utterance after a forced max-length split.
+        self._is_continuation = False
         self._silence_duration_ms = 0
         self._is_speaking = False
         self._current_phrase_start_time = 0.0
@@ -157,9 +162,8 @@ class SileroVAD:
         """Reset VAD internal state. Call on capture start/stop to prevent drift."""
         if self._vad_lib_available:
             self._reset_onnx_state()
-        self._phrase_buffer = []
-        self._phrase_duration_ms = 0
-        self._silence_duration_ms = 0
+        self._clear_phrase()
+        self._is_continuation = False
         self._is_speaking = False
         self._current_phrase_start_time = 0.0
         self._current_phrase_id = None
@@ -189,6 +193,19 @@ class SileroVAD:
             speaker=self.speaker,
         )
 
+    def _has_enough_speech(self) -> bool:
+        """True when the buffered phrase holds real speech, not a click or noise blip."""
+        if self._is_continuation:
+            # The utterance already passed the check before the forced split.
+            return self._speech_ms > 0
+        return self._speech_ms >= config.VAD_MIN_SPEECH_MS
+
+    def _clear_phrase(self) -> None:
+        self._phrase_buffer = []
+        self._phrase_duration_ms = 0
+        self._speech_ms = 0.0
+        self._silence_duration_ms = 0
+
     def get_partial_snapshot(self) -> SpeechPhrase | None:
         """Return a non-destructive, throttled snapshot of the active phrase."""
         if (
@@ -196,6 +213,9 @@ class SileroVAD:
             or not self._vad_lib_available
             or not self._is_speaking
             or not self._phrase_buffer
+            # A phrase that showed a partial must also get a final: wait until
+            # it can no longer be dropped as too short.
+            or not self._has_enough_speech()
         ):
             return None
 
@@ -251,9 +271,12 @@ class SileroVAD:
                         self._phrase_buffer.append(vad_chunk)
                         self._begin_phrase(chunk.captured_at)
                         self._phrase_duration_ms = len(self._phrase_buffer) * (512 / 16.0)
+                        self._speech_ms = 512 / 16.0
+                        self._is_continuation = False
                     else:
                         self._phrase_buffer.append(vad_chunk)
                         self._phrase_duration_ms += 512 / 16.0
+                        self._speech_ms += 512 / 16.0
                 else:
                     if self._is_speaking:
                         self._silence_duration_ms += 512 / 16.0
@@ -264,21 +287,15 @@ class SileroVAD:
                             # END SPEAKING
                             self._is_speaking = False
 
-                            duration_s = (
-                                sum(len(part) for part in self._phrase_buffer)
-                                / self._sample_rate
-                            )
-
-                            if duration_s * 1000 >= config.VAD_MIN_SPEECH_MS:
+                            if self._has_enough_speech():
                                 phrases.append(
                                     self._build_phrase(
                                         is_final=True, ended_at=chunk.captured_at
                                     )
                                 )
 
-                            self._phrase_buffer = []
-                            self._phrase_duration_ms = 0
-                            self._silence_duration_ms = 0
+                            self._clear_phrase()
+                            self._is_continuation = False
                             self._current_phrase_id = None
                             self._partial_revision = 0
                             self._last_partial_samples = 0
@@ -296,9 +313,8 @@ class SileroVAD:
                         self._build_phrase(is_final=True, ended_at=chunk.captured_at)
                     )
                     # Reset but keep speaking true to continue buffering next part
-                    self._phrase_buffer = []
-                    self._phrase_duration_ms = 0
-                    self._silence_duration_ms = 0
+                    self._clear_phrase()
+                    self._is_continuation = True
                     self._begin_phrase(chunk.captured_at)
 
             except (RuntimeError, ValueError, TypeError, OSError) as e:
@@ -311,22 +327,14 @@ class SileroVAD:
         if not self._vad_lib_available:
             return None
 
-        if self._phrase_buffer and self._phrase_duration_ms > config.VAD_MIN_SPEECH_MS:
+        phrase = None
+        if self._phrase_buffer and self._has_enough_speech():
             phrase = self._build_phrase(is_final=True, ended_at=time.time())
-            self._phrase_buffer = []
-            self._phrase_duration_ms = 0
-            self._silence_duration_ms = 0
-            self._is_speaking = False
-            self._current_phrase_id = None
-            self._partial_revision = 0
-            self._last_partial_samples = 0
-            return phrase
 
-        self._phrase_buffer = []
-        self._phrase_duration_ms = 0
-        self._silence_duration_ms = 0
+        self._clear_phrase()
+        self._is_continuation = False
         self._is_speaking = False
         self._current_phrase_id = None
         self._partial_revision = 0
         self._last_partial_samples = 0
-        return None
+        return phrase

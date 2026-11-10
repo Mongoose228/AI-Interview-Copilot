@@ -28,6 +28,10 @@ class DeepgramEngine(SttEngine):
     _KEEPALIVE_CHECK_S = 0.5
     _RECONNECT_BASE_DELAY_S = 1.0
     _RECONNECT_MAX_DELAY_S = 30.0
+    # A stream that stays disconnected this long is reported as failed (feed_audio
+    # raises SttError) so the pipeline can fall back instead of silently going deaf.
+    _STREAM_DOWN_LIMIT_S = 10.0
+    _AUTH_FAILURE_STATUSES = (401, 403)
 
     def __init__(
         self,
@@ -53,6 +57,11 @@ class DeepgramEngine(SttEngine):
         self._stream_speech_started = 0.0
         self._send_lock = threading.Lock()
         self._last_send = 0.0
+        # Stream health, written by the WS thread and read by start_stream/feed_audio.
+        self._connected = threading.Event()
+        self._down_since: float | None = None  # monotonic; None while connected
+        self._last_error: str | None = None
+        self._fatal_error: str | None = None  # set when reconnecting is pointless
 
     @property
     def is_available(self) -> bool:
@@ -180,11 +189,16 @@ class DeepgramEngine(SttEngine):
             return "", 0.0
 
     def start_stream(self, on_transcript: TranscriptCallback) -> None:
+        """Open the live stream; raises ``SttError`` if it can't connect in time."""
         if not self.is_available:
-            raise RuntimeError("Deepgram API key not set")
+            raise SttError("Deepgram API key not set")
         self.close_stream()
         self._on_transcript = on_transcript
         self._stream_stop.clear()
+        self._connected.clear()
+        self._last_error = None
+        self._fatal_error = None
+        self._down_since = time.monotonic()
         self._stream_phrase_id = uuid.uuid4()
         self._stream_revision = 0
         self._stream_speech_started = time.time()
@@ -197,13 +211,46 @@ class DeepgramEngine(SttEngine):
         )
         self._ws_thread.start()
         self._keepalive_thread.start()
+        self._await_first_connection(self._ws_thread)
+
+    def _await_first_connection(self, ws_thread: threading.Thread) -> None:
+        """Block until the socket opens so a bad key or dead network fails loudly."""
+        deadline = time.monotonic() + config.NETWORK_CONNECT_TIMEOUT
+        while not self._connected.wait(0.05):
+            if self._fatal_error:
+                reason = self._fatal_error
+            elif not ws_thread.is_alive():
+                reason = self._last_error or "WebSocket thread exited"
+            elif time.monotonic() >= deadline:
+                reason = self._last_error or "connection timed out"
+            else:
+                continue
+            self.close_stream()
+            raise SttError(f"Deepgram stream failed to connect: {reason}")
+
+    def _stream_failure(self) -> str | None:
+        """Why the stream is considered dead, or None while it is usable/recovering."""
+        if self._fatal_error:
+            return self._fatal_error
+        down_since = self._down_since
+        if down_since is not None:
+            down_for = time.monotonic() - down_since
+            if down_for > self._STREAM_DOWN_LIMIT_S:
+                detail = f": {self._last_error}" if self._last_error else ""
+                return f"Deepgram stream down for {down_for:.0f}s{detail}"
+        return None
 
     def feed_audio(self, pcm16: bytes, sample_rate: int = 16000) -> None:
         if sample_rate != 16000:
             logger.warning("Deepgram feed_audio expects 16 kHz PCM16")
-        ws = self._ws
-        if not ws or self._stream_stop.is_set():
+        if self._stream_stop.is_set():
             return
+        failure = self._stream_failure()
+        if failure:
+            raise SttError(failure)
+        ws = self._ws
+        if not ws:
+            return  # reconnecting; audio during a short outage is dropped
         with self._send_lock:
             try:
                 ws.send(pcm16, _OPCODE_BINARY)
@@ -252,12 +299,13 @@ class DeepgramEngine(SttEngine):
     def _ws_loop(self) -> None:
         try:
             import websocket
-        except ImportError as e:
+        except ImportError:
             logger.error(
                 "websocket-client is required for Deepgram streaming: "
                 "pip install websocket-client"
             )
-            raise RuntimeError("websocket-client not installed") from e
+            self._fatal_error = "websocket-client is not installed"
+            return
 
         headers = [f"Authorization: Token {self._api_key}"]
         delay = self._RECONNECT_BASE_DELAY_S
@@ -267,6 +315,10 @@ class DeepgramEngine(SttEngine):
 
         def on_error(_ws, error):
             logger.error(f"Deepgram WS error: {error}")
+            self._last_error = str(error)
+            status = getattr(error, "status_code", None)
+            if status in self._AUTH_FAILURE_STATUSES:
+                self._fatal_error = f"Deepgram rejected the API key ({status})"
 
         def on_close(_ws, *_args):
             logger.info("Deepgram WS closed")
@@ -277,6 +329,9 @@ class DeepgramEngine(SttEngine):
             delay = self._RECONNECT_BASE_DELAY_S
             self._last_send = time.monotonic()
             self._ws = ws
+            self._down_since = None
+            self._last_error = None
+            self._connected.set()
 
         while not self._stream_stop.is_set():
             ws_app = websocket.WebSocketApp(
@@ -295,14 +350,20 @@ class DeepgramEngine(SttEngine):
                 ws_app.run_forever(ping_interval=20, ping_timeout=10)
             except Exception as e:
                 logger.error(f"Deepgram WS loop failed: {e}")
+                self._last_error = str(e)
             finally:
                 self._ws = None
+                if self._down_since is None:
+                    self._down_since = time.monotonic()
             if self._stream_stop.is_set():
                 break
             cb = self._on_transcript
             if cb and self._stream_revision > 0:
                 # Close the interrupted utterance so its provisional card doesn't linger.
                 self._emit(cb, text="", is_final=True, confidence=0.0)
+            if self._fatal_error:
+                logger.error(f"Deepgram stream stopped: {self._fatal_error}")
+                break
             logger.warning(f"Deepgram WS disconnected; reconnecting in {delay:.1f}s")
             if self._stream_stop.wait(delay):
                 break

@@ -12,6 +12,8 @@
 
 ### Changed
 
+- LLM context includes the answers suggested for earlier questions, so follow-ups ("can you elaborate?") build on them; Clear resets them
+- `SONIOX_MODEL` default is `stt-async-v6` (real-time model names are replaced with it)
 - Default / recommended STT path is local Whisper; Deepgram remains available but unused unless opted in (paid)
 - Dual-path enabled by default for Whisper: `tiny.en` provisional UI + `base.en` final
 - Dual-channel mic: separate VAD used only to suppress loopback while you speak; mic audio is not transcribed
@@ -24,6 +26,19 @@
 
 ### Fixed
 
+- Dual-channel: a whole interviewer question was dropped if the candidate's mic was active at the moment the phrase ended; a phrase is now suppressed only when the mic overlaps at least half of it, and a suppressed phrase closes the provisional card its partials opened
+- Soniox backend called an endpoint that does not exist; it now uses the documented file-based REST API (upload → transcription → poll → transcript) with the `stt-async-v6` model
+- Audio retry counter was reset on every successful device open, so a device that opened but failed on read retried forever at "1/5"; it now resets only after 5 s of healthy capture
+- Provisional (partial) snapshots were sent to cloud STT (Groq / Soniox / Deepgram batch) when dual-path was off; they are now transcribed only by local engines
+- OpenRouter response stream is closed when an answer is cancelled; an answer cut off by `MAX_LLM_TOKENS` is marked with "…"
+- Whisper hallucination filter judged a multi-segment phrase by its worst segment and dropped all of it; segments are now filtered individually
+- Deepgram streaming went silently deaf on a bad key or lost network: `start_stream` now fails if the socket doesn't open within `NETWORK_CONNECT_TIMEOUT`, and a stream down for more than 10 s (or rejected with 401/403) is reported; capture then shows an error, trips `STT_FALLBACK` and switches to phrase-by-phrase transcription (Pause → Resume retries the stream)
+- A question with a pause in the middle was split into two cards and two LLM requests: the debounce now also waits (bounded by `LLM_MAX_WAIT_FOR_SPEECH_END_S`) for phrases still queued or being transcribed
+- `VAD_MIN_SPEECH_MS` counted pre-roll and trailing silence, so a single 32 ms click became a 0.5 s "phrase" sent to STT; only voiced time counts now
+- A finished answer never finalized its card when a newer question arrived while the answer was being translated
+- A card already sent to the LLM could be deleted when a following noise phrase (whose partial was shown on it) produced an empty final
+- Capture thread exited for good if the device errored while paused; Resume now reopens audio
+- OpenRouter failures (bad key, 402 credits, 429, network) are shown in the GUI instead of a silent FAILED card
 - Candidate speech no longer reaches the LLM with cloud STT (`speaker` kept by Deepgram/Groq/Soniox)
 - Provisional STT no longer runs on the capture thread (caused audio drops)
 - Per-chunk peak normalization pumped the volume; "Light denoise" had no effect on 20 ms chunks

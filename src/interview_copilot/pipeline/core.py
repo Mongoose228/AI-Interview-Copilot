@@ -8,6 +8,7 @@ Threads and their modules:
 
 import asyncio
 import threading
+import uuid
 from typing import Literal
 
 from ..audio.dual_capture import DualAudioCapture
@@ -91,6 +92,8 @@ class InterviewPipeline:
         self._status_callback = None
 
         self.transcript_history: list[Transcript] = []
+        # Question phrase_id -> answer suggested for it (context for follow-ups).
+        self.suggested_answers: dict[uuid.UUID, str] = {}
         self._active_profile = None
         self._profile_lock = threading.Lock()
         self._suggestions_disabled_reason: Literal[
@@ -244,6 +247,7 @@ class InterviewPipeline:
 
     def clear_history(self):
         self.transcript_history.clear()
+        self.suggested_answers.clear()
 
     # --- capture control (signals only; the capture thread acts on them) -----------
 
@@ -252,6 +256,8 @@ class InterviewPipeline:
         self._emit_status("Paused")
 
     def resume_capture(self):
+        # Capture reopens on resume: give a stream that was lost earlier another try.
+        self._refresh_streaming_mode()
         self._pause_event.clear()
         self._restart_capture.set()
         self._emit_status("Listening…")

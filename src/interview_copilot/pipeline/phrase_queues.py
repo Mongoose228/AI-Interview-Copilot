@@ -34,6 +34,11 @@ class PhraseQueues:
         with self._lock:
             return set(self._final_ids)
 
+    def has_pending_finals(self) -> bool:
+        """True while a final phrase is queued or being transcribed."""
+        with self._lock:
+            return bool(self._final_ids)
+
     def put_partial(self, phrase: SpeechPhrase) -> None:
         """Keep only the newest partial snapshot."""
         try:
@@ -48,16 +53,20 @@ class PhraseQueues:
             except queue.Full:
                 pass
 
+    def discard_partial(self, phrase_id) -> None:
+        """Evict the queued partial snapshot of ``phrase_id``, if any."""
+        try:
+            queued_partial = self.partials.get_nowait()
+        except queue.Empty:
+            return
+        if queued_partial.id != phrase_id:
+            self.put_partial(queued_partial)
+
     def put_final(self, phrase: SpeechPhrase) -> None:
         """Queue a final phrase, blocking (until stop) rather than dropping it."""
         with self._lock:
             self._final_ids.add(phrase.id)
-        try:
-            queued_partial = self.partials.get_nowait()
-            if queued_partial.id != phrase.id:
-                self.put_partial(queued_partial)
-        except queue.Empty:
-            pass
+        self.discard_partial(phrase.id)
         while not self._stop_event.is_set():
             try:
                 self.finals.put(phrase, timeout=0.2)

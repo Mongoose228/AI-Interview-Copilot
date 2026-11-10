@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     GROQ_WHISPER_MODEL: str = "whisper-large-v3-turbo"
 
     SONIOX_API_KEY: str | None = None
-    SONIOX_MODEL: str = "stt-rt-preview"
+    SONIOX_MODEL: str = "stt-async-v6"
 
     # Whisper Settings
     WHISPER_MODEL: str = "base.en"
@@ -81,8 +81,9 @@ class Settings(BaseSettings):
     # Debounce: seconds of silence after last transcript before sending to LLM.
     # Lower default when using fast cloud STT; raise for Whisper-only CPU.
     LLM_DEBOUNCE_DELAY_S: float = 0.25
-    # Upper bound on waiting for VAD speech-end before flushing to the LLM anyway
-    # (continuous background audio can keep VAD "speaking" indefinitely).
+    # Upper bound on waiting for VAD speech-end and the pending STT final before
+    # flushing to the LLM anyway (continuous background audio can keep VAD
+    # "speaking" indefinitely).
     LLM_MAX_WAIT_FOR_SPEECH_END_S: float = 4.0
 
     # Partial STT settings (bounded to one in-flight CPU inference)

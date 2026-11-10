@@ -1,7 +1,9 @@
 import re
-from collections.abc import Awaitable, Callable
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
 
 import httpx
+import openai
 from openai import AsyncOpenAI
 
 from ..config import config
@@ -33,6 +35,40 @@ def _detect_needs_verification(text: str) -> bool:
         if pattern.search(text):
             return True
     return False
+
+
+# Appended when the model stopped at the token limit, so a cut-off answer is visible.
+_TRUNCATION_MARK = " …"
+
+
+async def _close_stream(stream) -> None:
+    close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+    if close is None:
+        return
+    try:
+        await close()
+    except Exception as e:
+        logger.debug(f"OpenRouter stream close failed: {e}")
+
+
+class SuggestionError(Exception):
+    """OpenRouter request failed; the message is short enough to show in the GUI."""
+
+
+def _describe_error(e: Exception) -> str:
+    if isinstance(e, openai.AuthenticationError):
+        return "OpenRouter rejected the API key (401). Check it in Settings."
+    if isinstance(e, openai.APIStatusError) and e.status_code == 402:
+        return "OpenRouter: insufficient credits (402)."
+    if isinstance(e, openai.RateLimitError):
+        return "OpenRouter rate limit reached (429). Try again shortly."
+    if isinstance(e, openai.APITimeoutError):
+        return "OpenRouter request timed out."
+    if isinstance(e, openai.APIConnectionError):
+        return "Cannot reach OpenRouter (network error)."
+    if isinstance(e, openai.APIStatusError):
+        return f"OpenRouter error {e.status_code}: {e.message}"
+    return f"OpenRouter request failed: {e}"
 
 
 class OpenRouterSuggester:
@@ -107,8 +143,15 @@ class OpenRouterSuggester:
         self,
         transcript_history: list[Transcript],
         profile: ProfileSnapshot,
-        stream_callback: Callable[[str], Awaitable[None]] | None = None
+        stream_callback: Callable[[str], Awaitable[None]] | None = None,
+        answers: Mapping[uuid.UUID, str] | None = None,
     ) -> SuggestionResult | None:
+        """Stream an answer to the last question in ``transcript_history``.
+
+        ``answers`` maps earlier questions (by ``phrase_id``) to the answers
+        suggested for them, so follow-up questions have context.
+        Raises ``SuggestionError`` when the request fails.
+        """
         if not self._client:
             return None
 
@@ -126,6 +169,9 @@ class OpenRouterSuggester:
                 context_lines.append(f'Current question (Interviewer): "{safe_text}"')
             else:
                 context_lines.append(f'- Interviewer: "{safe_text}"')
+                answer = sanitize_for_prompt((answers or {}).get(t.phrase_id, ""))
+                if answer:
+                    context_lines.append(f'  Suggested answer: "{answer}"')
 
         context = "\n".join(context_lines)
 
@@ -135,7 +181,9 @@ class OpenRouterSuggester:
         system_prompt = self._build_system_prompt(profile)
         user_prompt = (
             f"Conversation context:\n{context}\n\n"
-            f"Provide a suggested response to the CURRENT question only."
+            "Earlier suggested answers are what the candidate most likely said;"
+            " keep follow-up answers consistent with them.\n"
+            "Provide a suggested response to the CURRENT question only."
         )
 
         try:
@@ -161,16 +209,33 @@ class OpenRouterSuggester:
             )
 
             full_text = ""
-            async for chunk in response_stream:
-                if chunk.choices and chunk.choices[0].delta.content is not None:
-                    token = chunk.choices[0].delta.content
-                    full_text += token
-                    if stream_callback:
-                        await stream_callback(token)
+            finish_reason = None
+            try:
+                async for chunk in response_stream:
+                    if not chunk.choices:
+                        continue
+                    choice = chunk.choices[0]
+                    finish_reason = getattr(choice, "finish_reason", None) or finish_reason
+                    if choice.delta.content is not None:
+                        token = choice.delta.content
+                        full_text += token
+                        if stream_callback:
+                            await stream_callback(token)
+            finally:
+                # Also runs on cancellation (a newer question arrived): closing the
+                # HTTP response stops the provider generating tokens nobody will read.
+                await _close_stream(response_stream)
 
             full_text = full_text.strip()
             if not full_text:
                 return None
+            if finish_reason == "length":
+                logger.warning(
+                    f"Suggestion cut off at MAX_LLM_TOKENS={config.MAX_LLM_TOKENS}"
+                )
+                if stream_callback:
+                    await stream_callback(_TRUNCATION_MARK)
+                full_text += _TRUNCATION_MARK
 
             return SuggestionResult(
                 answer_en=full_text,
@@ -179,4 +244,4 @@ class OpenRouterSuggester:
 
         except Exception as e:
             logger.error(f"OpenRouter Suggestion failed: {e}")
-            return None
+            raise SuggestionError(_describe_error(e)) from e

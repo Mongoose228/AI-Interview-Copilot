@@ -119,16 +119,114 @@ def test_deepgram_http_error_raises_stt_error():
         eng.transcribe(_phrase())
 
 
-def test_soniox_reuses_http_client_and_keeps_speaker():
+class _SonioxApi:
+    """Fake of Soniox's file-based REST API behind ``httpx.Client.request``."""
+
+    def __init__(self, statuses, *, text="hello", error_message=None):
+        self._statuses = list(statuses)  # create response first, then each poll
+        self.text = text
+        self.error_message = error_message
+        self.calls = []
+        self.job_body = None
+
+    def _job(self):
+        return {"id": "tr-1", "status": self._statuses.pop(0),
+                "error_message": self.error_message}
+
+    def request(self, method, url, headers=None, **kwargs):
+        assert headers == {"Authorization": "Bearer k"}
+        path = url.split("/v1", 1)[1]
+        self.calls.append((method, path))
+        if (method, path) == ("POST", "/files"):
+            assert kwargs["files"]["file"][1][:4] == b"RIFF"
+            return _Resp({"id": "file-1"}, status=201)
+        if (method, path) == ("POST", "/transcriptions"):
+            self.job_body = kwargs["json"]
+            return _Resp(self._job(), status=201)
+        if (method, path) == ("GET", "/transcriptions/tr-1"):
+            return _Resp(self._job())
+        if (method, path) == ("GET", "/transcriptions/tr-1/transcript"):
+            return _Resp({"id": "tr-1", "text": self.text, "tokens": []})
+        if method == "DELETE":
+            return _Resp({}, status=204)
+        raise AssertionError(f"unexpected Soniox call: {method} {path}")
+
+    def wait_for_cleanup(self):
+        deadline = time.time() + 2.0
+        while len([c for c in self.calls if c[0] == "DELETE"]) < 2 and time.time() < deadline:
+            time.sleep(0.01)
+
+
+def test_soniox_uses_documented_async_rest_flow(monkeypatch):
+    monkeypatch.setattr("interview_copilot.stt.soniox._POLL_INTERVAL_S", 0.0)
     eng = SonioxEngine(api_key="k")
-    client = _Client(_Resp({"text": "hello"}))
-    eng._http = client
-    a = eng.transcribe(_phrase("candidate"))
-    eng.transcribe(_phrase("candidate"))
-    assert a.text_en == "hello"
-    assert a.speaker == "candidate"
-    assert client.calls == 2
-    assert eng._get_http_client() is client
+    api = _SonioxApi(["queued", "processing", "completed"])
+    eng._http = api
+
+    t = eng.transcribe(_phrase("candidate"))
+    api.wait_for_cleanup()
+
+    assert t.text_en == "hello"
+    assert t.speaker == "candidate"
+    assert api.job_body == {
+        "model": "stt-async-v6", "file_id": "file-1", "language_hints": ["en"]
+    }
+    assert api.calls == [
+        ("POST", "/files"),
+        ("POST", "/transcriptions"),
+        ("GET", "/transcriptions/tr-1"),
+        ("GET", "/transcriptions/tr-1"),
+        ("GET", "/transcriptions/tr-1/transcript"),
+        ("DELETE", "/transcriptions/tr-1"),
+        ("DELETE", "/files/file-1"),
+    ]
+    assert eng._get_http_client() is api
+
+
+def test_soniox_failed_job_raises_stt_error(monkeypatch):
+    monkeypatch.setattr("interview_copilot.stt.soniox._POLL_INTERVAL_S", 0.0)
+    eng = SonioxEngine(api_key="k")
+    api = _SonioxApi(["queued", "error"], error_message="unsupported audio")
+    eng._http = api
+
+    with pytest.raises(SttError, match="unsupported audio"):
+        eng.transcribe(_phrase())
+    api.wait_for_cleanup()
+    assert ("DELETE", "/files/file-1") in api.calls
+
+
+def test_soniox_realtime_model_name_is_replaced(monkeypatch):
+    monkeypatch.setattr(config, "SONIOX_MODEL", "stt-rt-preview")
+    assert SonioxEngine(api_key="k")._model == "stt-async-v6"
+    monkeypatch.setattr(config, "SONIOX_MODEL", "stt-async-v5")
+    assert SonioxEngine(api_key="k")._model == "stt-async-v5"
+
+
+def test_whisper_drops_only_the_doubtful_segment():
+    from types import SimpleNamespace
+
+    from interview_copilot.stt.whisper_engine import WhisperEngine
+
+    def seg(text, logprob, no_speech):
+        return SimpleNamespace(text=text, avg_logprob=logprob, no_speech_prob=no_speech)
+
+    eng = WhisperEngine.__new__(WhisperEngine)  # skip model download/load
+    eng._lock = threading.Lock()
+    eng._initial_prompt = None
+    segments = []
+    eng._model = SimpleNamespace(
+        transcribe=lambda *a, **k: (iter(segments), SimpleNamespace(language="en"))
+    )
+
+    segments[:] = [
+        seg(" How would you shard", -0.3, 0.02),
+        seg(" Thanks for watching.", -0.4, 0.9),  # hallucinated over a pause
+        seg(" a Postgres table?", -0.35, 0.05),
+    ]
+    assert eng.transcribe(_phrase()).text_en == "How would you shard a Postgres table?"
+
+    segments[:] = [seg(" Subscribe to my channel.", -0.4, 0.9)]
+    assert eng.transcribe(_phrase()).text_en == ""
 
 
 def test_deepgram_reload_api_key(monkeypatch):
@@ -233,6 +331,175 @@ def test_reload_api_keys_restarts_stream_only_when_stt_key_changed(
     stt.key_changed = True
     p.reload_api_keys()
     assert p._restart_capture.is_set()
+
+
+class _DyingStreamStt(_StreamingStt):
+    """Stream opens fine, then is reported dead on the first audio chunk."""
+
+    def __init__(self):
+        super().__init__()
+        self.stream_starts = 0
+        self.stream_closes = 0
+
+    def start_stream(self, on_transcript):
+        self.stream_starts += 1
+
+    def feed_audio(self, pcm16, sample_rate=16000):
+        raise SttError("stream down")
+
+    def close_stream(self):
+        self.stream_closes += 1
+
+
+def test_failover_trips_when_stream_dies():
+    primary = _DyingStreamStt()
+    fallback = _Engine(name="fallback")
+    eng = FailoverSttEngine(primary, fallback)
+
+    eng.start_stream(lambda t: None)
+    with pytest.raises(SttError):
+        eng.feed_audio(b"\x00\x00")
+    eng.close_stream()
+
+    assert eng.supports_streaming() is False
+    assert eng.transcribe(_phrase()).text_en == "fallback"
+    assert primary.calls == 0
+
+
+def test_capture_falls_back_to_batch_when_stream_dies(monkeypatch, sample_profile):
+    from interview_copilot.pipeline.capture import CaptureWorker
+
+    monkeypatch.setattr(config, "STT_BACKEND", "deepgram")
+    stt = _DyingStreamStt()
+    p = _pipeline(stt, sample_profile)
+    errors = []
+    p.set_callbacks(
+        transcript_callback=lambda r: None,
+        suggestion_callback=lambda r: None,
+        token_callback=lambda *_: None,
+        error_callback=lambda msg, **k: errors.append(msg),
+        audio_status_callback=lambda *a: None,
+    )
+    assert p._streaming_stt is True
+
+    opens = []
+    real_start = p.audio.start
+    monkeypatch.setattr(
+        p.audio, "start", lambda device_id=None: (opens.append(1), real_start(device_id))
+    )
+    worker = threading.Thread(target=CaptureWorker(p).run, daemon=True)
+    worker.start()
+    deadline = time.time() + 3.0
+    while len(opens) < 2 and time.time() < deadline:
+        time.sleep(0.02)
+    p._stop_event.set()
+    worker.join(timeout=3.0)
+
+    assert not worker.is_alive()
+    assert p._streaming_stt is False
+    assert len(opens) >= 2  # capture reopened without the stream
+    assert stt.stream_starts == 1 and stt.stream_closes >= 1
+    assert any("Live STT stream unavailable" in e for e in errors)
+
+
+def test_partials_are_never_sent_to_cloud_stt(sample_profile):
+    import dataclasses
+
+    from interview_copilot.pipeline.stt_worker import SttWorker
+
+    cloud = _Engine(name="cloud")  # is_local is False by default
+    p = _pipeline(cloud, sample_profile)
+    partial = dataclasses.replace(_phrase(), is_final=False)
+
+    SttWorker(p).transcribe(partial)
+    assert cloud.calls == 0
+
+    SttWorker(p).transcribe(_phrase())
+    assert cloud.calls == 1
+
+
+class _OpensButCannotRead(FakeAudioCapture):
+    def __init__(self):
+        super().__init__()
+        self.opens = 0
+
+    def start(self, device_id=None):
+        self.opens += 1
+        super().start(device_id)
+
+    def read_chunk(self):
+        raise OSError("device gone")
+
+
+def test_capture_gives_up_when_device_opens_but_never_reads(monkeypatch, sample_profile):
+    from interview_copilot.pipeline import capture
+
+    monkeypatch.setattr(capture, "_AUDIO_RETRY_BASE_DELAY", 0.001)
+    p = _pipeline(_Engine(), sample_profile)
+    p.audio = _OpensButCannotRead()
+    errors = []
+    p.set_callbacks(
+        transcript_callback=lambda r: None,
+        suggestion_callback=lambda r: None,
+        token_callback=lambda *_: None,
+        error_callback=lambda msg, **k: errors.append(msg),
+        audio_status_callback=lambda *a: None,
+    )
+
+    worker = threading.Thread(target=capture.CaptureWorker(p).run, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    p._stop_event.set()
+
+    assert not worker.is_alive()  # used to retry forever at "1/5"
+    assert p.audio.opens == capture._MAX_AUDIO_RETRIES + 1
+    assert any("Audio device lost after retries" in e for e in errors)
+
+
+class _ScriptedVad(FakeVAD):
+    """One script entry per chunk: (is_speaking_after, phrases_returned)."""
+
+    def __init__(self, script):
+        super().__init__()
+        self._script = list(script)
+
+    def process_chunk(self, chunk):
+        self._is_speaking, phrases = self._script.pop(0)
+        return phrases
+
+
+def _run_loopback_phrase(sample_profile, mic_activity):
+    """Feed one loopback phrase; ``mic_activity[i]`` says if the mic was active on chunk i."""
+    from interview_copilot.models import AudioChunk
+    from interview_copilot.pipeline.capture import CaptureWorker
+
+    phrase = _phrase("interviewer")
+    p = _pipeline(_Engine(), sample_profile)
+    p.vad = _ScriptedVad([(True, [])] * (len(mic_activity) - 1) + [(False, [phrase])])
+    published = []
+    p._publish_transcript = published.append
+    worker = CaptureWorker(p)
+    mic = iter(mic_activity)
+    worker._process_mic_chunks = lambda: next(mic)
+    chunk = AudioChunk(uuid.uuid4(), np.zeros(320, dtype=np.float32), 16000, 1, time.time())
+    for _ in mic_activity:
+        worker._handle_chunk(chunk, stream_open=False)
+    return p, phrase, published
+
+
+def test_question_survives_candidate_chiming_in_at_the_end(sample_profile):
+    # 3 s question, candidate starts answering during the trailing silence.
+    p, phrase, published = _run_loopback_phrase(sample_profile, [False] * 130 + [True] * 20)
+    assert p.queues.finals.get_nowait() is phrase
+    assert published == []
+
+
+def test_candidate_echo_is_dropped_and_its_card_closed(sample_profile):
+    p, phrase, published = _run_loopback_phrase(sample_profile, [True] * 50)
+    assert p.queues.finals.empty()
+    assert len(published) == 1
+    assert published[0].phrase_id == phrase.id
+    assert published[0].is_final and published[0].text_en == ""
 
 
 # --- Dual capture --------------------------------------------------------------

@@ -59,7 +59,7 @@ Cloud backends stay in the app for later; do not enable them unless you want to 
 | `whisper` (**default**) | Local faster-whisper; $0; recommended now |
 | `deepgram` | Streaming Nova-3 (paid); optional later |
 | `groq` | Cloud Whisper via Groq; optional |
-| `soniox` | Cloud STT; optional |
+| `soniox` | Cloud STT via Soniox's file-based REST API (upload + poll per phrase, slower); optional |
 
 Set keys in `.env` or **Settings** only if you switch off Whisper. Keys changed in
 Settings apply immediately (a running Deepgram stream reconnects with the new key);
@@ -73,6 +73,10 @@ With Whisper, profile terms still help via `initial_prompt` when
   slower than real time.
 - **Failover** (`STT_FALLBACK`, default `whisper`): if a cloud backend fails (network,
   HTTP, auth), transcription switches to the fallback and retries the primary after 60 s.
+  A Deepgram stream that can't connect, or stays down for more than 10 s, also trips it:
+  capture continues phrase by phrase (Pause → Resume retries the stream).
+- Provisional snapshots are only transcribed locally (dual-path `tiny.en`, or Whisper
+  itself); they are never sent to a cloud backend.
 - `STT_CLOUD_ENDPOINTING` is deprecated and ignored: with Deepgram streaming, Deepgram
   always decides where utterances end.
 
@@ -89,9 +93,10 @@ interview-copilot-cli stt-bakeoff --out bench_bakeoff.json
 - **Loopback** (default): records what your speakers play, i.e. the interviewer.
 - **Dual-channel** (`AUDIO_DUAL_CHANNEL=true` or Settings): also opens your microphone
   (`AUDIO_MIC_DEVICE`, auto-picked if empty). The mic is **not transcribed**; a second VAD
-  only detects when you speak so loopback phrases are suppressed during that time
-  (`AUDIO_SUPPRESS_LOOPBACK_WHILE_MIC=true`) — your own voice echoed from the speakers
-  doesn't become an "interviewer question".
+  only detects when you speak: a loopback phrase you talked over for at least half of
+  its length is dropped (`AUDIO_SUPPRESS_LOOPBACK_WHILE_MIC=true`), so your own voice
+  echoed from the speakers doesn't become an "interviewer question". A question you only
+  overlap at the end (an "mm-hm", or starting to answer) is kept.
 - **DSP** (`DSP_ENABLED=true`): mono mix, resample to 16 kHz, a light noise gate
   (`DSP_DENOISE_ENABLED`) and smoothed auto-gain (`DSP_NORMALIZE_ENABLED`) that keep state
   across 20 ms chunks.

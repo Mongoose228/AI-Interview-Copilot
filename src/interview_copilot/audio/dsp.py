@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import io
+import wave
+
 import numpy as np
 
 from ..config import config
@@ -209,3 +212,14 @@ def process_chunk_audio(
 def float32_to_pcm16(data: np.ndarray) -> bytes:
     clipped = np.clip(data, -1.0, 1.0)
     return (clipped * 32767.0).astype(np.int16).tobytes()
+
+
+def float32_to_wav_bytes(data: np.ndarray, sample_rate: int = _TARGET_SR) -> bytes:
+    """Mono float32 samples → in-memory 16-bit PCM WAV file."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(float32_to_pcm16(data))
+    return buf.getvalue()

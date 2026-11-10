@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections import deque
 from typing import TYPE_CHECKING
 
 from ..config import config
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 
 _MAX_HISTORY = 100
 _HISTORY_FOR_LLM = 5
+_SPEECH_POLL_S = 0.05
 
 
 class TranscriptOrchestrator:
@@ -40,6 +42,9 @@ class TranscriptOrchestrator:
         self._first_partial_cards: set = set()
         # STT phrase id -> card id it was displayed on (for cleanup on empty finals).
         self._phrase_card_ids: dict = {}
+        # Recently finalized phrase ids: a partial still in flight when its phrase
+        # was closed (e.g. discarded as mic echo) must not reopen a card.
+        self._closed_phrases: deque = deque(maxlen=64)
 
     async def run(self) -> None:
         p = self._p
@@ -114,12 +119,15 @@ class TranscriptOrchestrator:
 
     def _on_empty_final(self, transcript: Transcript) -> None:
         """STT heard nothing: drop the provisional card unless it holds earlier segments."""
+        self._closed_phrases.append(transcript.phrase_id)
         card_id = self._phrase_card_ids.pop(transcript.phrase_id, None)
         self._latest_partial_revisions.pop(transcript.phrase_id, None)
         if not self.pending and card_id is not None:
             self._remove_card(card_id)
 
     def _on_partial(self, transcript: Transcript) -> None:
+        if transcript.phrase_id in self._closed_phrases:
+            return  # late snapshot of a phrase that already got its final
         previous = self._latest_partial_revisions.get(transcript.phrase_id, -1)
         if transcript.revision <= previous:
             return  # out-of-order snapshot
@@ -141,6 +149,7 @@ class TranscriptOrchestrator:
                 logger.info(f"[Latency] speech_start_to_first_partial_visible={latency:.3f}s")
 
     def _on_final(self, transcript: Transcript) -> None:
+        self._closed_phrases.append(transcript.phrase_id)
         self._latest_partial_revisions.pop(transcript.phrase_id, None)
         self._phrase_card_ids.pop(transcript.phrase_id, None)
 
@@ -210,14 +219,42 @@ class TranscriptOrchestrator:
         self._p._background_tasks.add(task)
         task.add_done_callback(self._p._background_tasks.discard)
 
+    def _question_still_open(self) -> bool:
+        """The interviewer is still talking, or a finished phrase isn't transcribed yet."""
+        p = self._p
+        return (
+            getattr(p.vad, "is_speaking", False)
+            or p.queues.has_pending_finals()
+            or not p.transcript_queue.empty()
+        )
+
+    async def _wait_for_question_end(self) -> None:
+        """Hold the question open (bounded) while more of it is on the way.
+
+        A new phrase may be in progress before its first partial, and after VAD
+        closes it the STT worker still needs time to produce its final. That
+        final restarts the debounce (cancelling this wait), so the tail merges
+        into the same card instead of becoming a separate question.
+        """
+        deadline = time.monotonic() + config.LLM_MAX_WAIT_FOR_SPEECH_END_S
+        # Once activity was seen, require one extra quiet poll: the hand-offs
+        # VAD → STT queue → event loop each leave a brief gap with nothing visible.
+        quiet_polls_needed = 1
+        quiet_polls = 0
+        while time.monotonic() < deadline:
+            if self._question_still_open():
+                quiet_polls_needed = 2
+                quiet_polls = 0
+            else:
+                quiet_polls += 1
+                if quiet_polls >= quiet_polls_needed:
+                    return
+            await asyncio.sleep(_SPEECH_POLL_S)
+
     async def _flush_pending(self) -> None:
         p = self._p
         await asyncio.sleep(config.LLM_DEBOUNCE_DELAY_S)
-        # A new phrase may already be in progress before its first partial STT result.
-        # Keep the current question open until VAD finalizes that phrase (bounded).
-        deadline = time.monotonic() + config.LLM_MAX_WAIT_FOR_SPEECH_END_S
-        while getattr(p.vad, "is_speaking", False) and time.monotonic() < deadline:
-            await asyncio.sleep(0.05)
+        await self._wait_for_question_end()
 
         if not self.pending:
             return
@@ -227,6 +264,11 @@ class TranscriptOrchestrator:
         card_id = self.active_card_id or segments[0].phrase_id
         self.active_card_id = None
         self._first_partial_cards.discard(card_id)
+        # A phrase still in progress may have shown partials on this card; once the
+        # question goes to the LLM, its later (possibly empty) final must not remove it.
+        self._phrase_card_ids = {
+            pid: cid for pid, cid in self._phrase_card_ids.items() if cid != card_id
+        }
 
         merged = merge_segments(segments, card_id)
         logger.info(
@@ -240,6 +282,10 @@ class TranscriptOrchestrator:
         p.transcript_history.append(merged)
         if len(p.transcript_history) > _MAX_HISTORY:
             p.transcript_history = p.transcript_history[-_MAX_HISTORY:]
+            kept = {t.phrase_id for t in p.transcript_history}
+            p.suggested_answers = {
+                k: v for k, v in p.suggested_answers.items() if k in kept
+            }
         history_snapshot = list(p.transcript_history[-_HISTORY_FOR_LLM:])
 
         with p._profile_lock:

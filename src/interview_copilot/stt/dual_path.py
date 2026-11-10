@@ -44,6 +44,10 @@ class DualPathSttEngine(SttEngine):
     def is_available(self) -> bool:
         return self.final.is_available
 
+    @property
+    def is_local(self) -> bool:
+        return self.final.is_local
+
     def supports_streaming(self) -> bool:
         return self.final.supports_streaming()
 

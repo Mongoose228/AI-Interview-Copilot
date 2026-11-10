@@ -7,7 +7,7 @@ import time
 
 from ..logging_config import logger
 from ..models import SpeechPhrase, Transcript
-from .base import SttEngine, TranscriptCallback
+from .base import SttEngine, SttError, TranscriptCallback
 
 
 class FailoverSttEngine(SttEngine):
@@ -25,6 +25,10 @@ class FailoverSttEngine(SttEngine):
     @property
     def is_available(self) -> bool:
         return self.primary.is_available or self.fallback.is_available
+
+    @property
+    def is_local(self) -> bool:
+        return self._active().is_local
 
     def supports_streaming(self) -> bool:
         eng = self._active()
@@ -110,8 +114,15 @@ class FailoverSttEngine(SttEngine):
 
     def feed_audio(self, pcm16: bytes, sample_rate: int = 16000) -> None:
         eng = self._active_stream or self._active()
-        if eng.supports_streaming():
+        if not eng.supports_streaming():
+            return
+        try:
             eng.feed_audio(pcm16, sample_rate)
+        except SttError as e:
+            # The stream died for good: batch transcription should use the fallback too.
+            if eng is self.primary and self.fallback.is_available:
+                self._trip_to_fallback(str(e))
+            raise
 
     def close_stream(self) -> None:
         eng = self._active_stream or self._active()

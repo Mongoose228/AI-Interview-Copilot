@@ -84,6 +84,10 @@ class FakeWhisperEngine(SttEngine):
     def __init__(self, fake_text="fake transcription"):
         self.fake_text = fake_text
 
+    @property
+    def is_local(self) -> bool:
+        return True
+
     def warm_up(self):
         pass
 
@@ -135,10 +139,12 @@ class FakeVAD:
 
 
 class FakeSuggester:
-    def __init__(self, configured=True, answer="Suggested answer"):
+    def __init__(self, configured=True, answer="Suggested answer", error=None):
         self._configured = configured
         self.answer = answer
+        self.error = error
         self.calls = []
+        self.answers_seen = []
 
     @property
     def is_configured(self) -> bool:
@@ -147,8 +153,11 @@ class FakeSuggester:
     async def warm_up(self):
         pass
 
-    async def get_suggestion(self, history, profile, stream_callback=None):
+    async def get_suggestion(self, history, profile, stream_callback=None, answers=None):
         self.calls.append((history, profile))
+        self.answers_seen.append(dict(answers or {}))
+        if self.error:
+            raise self.error
         if stream_callback and self.answer:
             await stream_callback(self.answer)
         return SuggestionResult(answer_en=self.answer) if self.answer else None

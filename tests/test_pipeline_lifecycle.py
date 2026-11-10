@@ -1,6 +1,7 @@
 """Tests for pipeline stop/start lifecycle with DI fakes."""
 import asyncio
 import queue
+import threading
 import time
 import uuid
 
@@ -9,7 +10,9 @@ import pytest
 
 from interview_copilot.models import SpeechPhrase
 from interview_copilot.pipeline import InterviewPipeline
+from interview_copilot.pipeline.capture import CaptureWorker
 from tests.fakes import (
+    FakeAudioCapture,
     FakeProfileManager,
     FakeSuggester,
     FakeVAD,
@@ -181,3 +184,55 @@ def test_partial_superseded_by_queued_final(pipeline):
     assert pipeline.queues.is_superseded(_phrase(phrase_id, 1))
     pipeline.queues.mark_done(final)
     assert not pipeline.queues.is_superseded(_phrase(phrase_id, 1))
+
+
+class _FailsWhenPausedAudio(FakeAudioCapture):
+    """In the first session the user pauses mid-read and the device then errors."""
+
+    def __init__(self):
+        super().__init__()
+        self.pipeline = None
+        self.starts = 0
+
+    def start(self, device_id=None):
+        super().start(device_id)
+        self.starts += 1
+
+    def read_chunk(self):
+        if self.starts == 1:
+            self.pipeline.pause_capture()
+            raise OSError("device error during pause")
+        return super().read_chunk()
+
+
+def _wait_until(predicate, timeout=2.0):
+    deadline = time.time() + timeout
+    while not predicate() and time.time() < deadline:
+        time.sleep(0.01)
+
+
+def test_capture_resumes_after_error_while_paused(sample_profile):
+    audio = _FailsWhenPausedAudio()
+    p = InterviewPipeline(
+        audio=audio,
+        vad=FakeVAD(available=True),
+        stt=FakeWhisperEngine(),
+        translator=None,
+        suggester=FakeSuggester(configured=True),
+        profile_mgr=FakeProfileManager(sample_profile),
+    )
+    audio.pipeline = p
+    thread = threading.Thread(target=CaptureWorker(p).run, daemon=True)
+    thread.start()
+    try:
+        _wait_until(p._pause_event.is_set)
+        time.sleep(0.3)
+        assert thread.is_alive(), "capture thread exited while paused"
+
+        p.resume_capture()
+        _wait_until(lambda: audio.starts >= 2)
+        assert audio.starts == 2
+    finally:
+        p._stop_event.set()
+        thread.join(timeout=3.0)
+    assert not thread.is_alive()

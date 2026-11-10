@@ -27,7 +27,8 @@ async def process_transcript(
 ) -> None:
     """Translate the question and stream an answer; reports via pipeline callbacks.
 
-    Cancellation (a newer question arrived) reports INTERRUPTED/CANCELLED and re-raises.
+    Cancellation (a newer question arrived) reports INTERRUPTED/CANCELLED and re-raises;
+    once the answer is complete, cancellation still delivers it (minus its translation).
     """
     timings = [
         StageTiming(
@@ -73,7 +74,10 @@ async def process_transcript(
         start_t = time.time()
         p._emit_status("Thinking…")
         res = await suggester.get_suggestion(
-            history_snapshot, active_profile, stream_callback=stream_cb
+            history_snapshot,
+            active_profile,
+            stream_callback=stream_cb,
+            answers=dict(p.suggested_answers),
         )
         timings.append(
             StageTiming(
@@ -129,11 +133,13 @@ async def process_transcript(
     else:
         translation_ru = translation_res
     if isinstance(suggestion_res, BaseException):
-        logger.error(f"Processing error: {suggestion_res}")
-        p._emit_error(f"Processing error: {suggestion_res}", transient=True)
+        logger.error(f"Suggestion failed: {suggestion_res}")
+        p._emit_error(f"AI suggestion failed: {suggestion_res}", transient=True)
         suggestion_status = SuggestionStatus.FAILED
     else:
         suggestion = suggestion_res
+        if suggestion is not None:
+            p.suggested_answers[transcript.phrase_id] = suggestion.answer_en
 
     if suggestion_coro is not None:
         if suggestion is None and suggestion_status == SuggestionStatus.PENDING:
@@ -153,16 +159,24 @@ async def process_transcript(
         suggestion_status=suggestion_status,
     )
 
+    def deliver() -> None:
+        display_result(result, has_gui=p._suggestion_callback is not None)
+        if p._suggestion_callback:
+            p._suggestion_callback(result)
+
     if suggestion and suggestion.answer_en and can_translate:
         try:
             answer_ru = await asyncio.to_thread(translator.translate, suggestion.answer_en)
             result = dataclasses.replace(result, answer_ru=answer_ru)
+        except asyncio.CancelledError:
+            # A newer question arrived, but this answer is already complete:
+            # finalize its card without the RU translation instead of dropping it.
+            deliver()
+            raise
         except Exception as e:
             logger.warning(f"Failed to translate LLM answer: {e}")
 
-    display_result(result, has_gui=p._suggestion_callback is not None)
-    if p._suggestion_callback:
-        p._suggestion_callback(result)
+    deliver()
     if not p._pause_event.is_set():
         p._emit_status("Listening…")
 
