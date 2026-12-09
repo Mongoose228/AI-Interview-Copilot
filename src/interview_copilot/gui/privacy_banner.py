@@ -15,7 +15,7 @@ from ..logging_config import logger
 from ..paths import get_privacy_state_path
 from . import theme
 
-_STATE_KEY = "privacy_accepted_v3"
+_STATE_KEY = "privacy_accepted_v4"
 
 
 def _is_accepted() -> bool:
@@ -56,18 +56,19 @@ class PrivacyBanner(QFrame):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(10)
 
-        title = QLabel("Privacy notice")
+        title = QLabel("Конфиденциальность")
         title.setStyleSheet(
             f"color: {theme.TEXT_WARN}; font-size: 13px; font-weight: 600;"
         )
         layout.addWidget(title)
 
         lbl = QLabel(
-            "By default, speech is transcribed <b>locally with Whisper</b> "
-            "(audio stays on your machine). "
-            "Suggestions send transcripts and your candidate profile to "
-            "<b>OpenRouter</b>. Optional paid STT (Deepgram / Groq / Soniox) "
-            "or DeepL translation only run if you enable them and add keys."
+            "По умолчанию речь распознаётся <b>локально Whisper</b> (звук не покидает "
+            "компьютер). Для ответов текст разговора и профиль кандидата — а в режиме "
+            "урока фрагмент урока и ваши материалы — отправляются в <b>OpenRouter</b>. "
+            "Бесплатные модели (:free) обслуживают сторонние провайдеры, которые могут "
+            "сохранять запросы. Платные Deepgram / Groq / Soniox и перевод DeepL работают, "
+            "только если вы их включите и добавите ключи."
         )
         lbl.setWordWrap(True)
         lbl.setStyleSheet(f"color: {theme.TEXT_SECONDARY}; font-size: 12px;")
@@ -76,7 +77,7 @@ class PrivacyBanner(QFrame):
         btn_row = QHBoxLayout()
         btn_row.addStretch()
 
-        btn = QPushButton("I Understand")
+        btn = QPushButton("Понятно")
         btn.setCursor(Qt.PointingHandCursor)
         btn.setFixedWidth(140)
         btn.setStyleSheet(theme.privacy_button_style())

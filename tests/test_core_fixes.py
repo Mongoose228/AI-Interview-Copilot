@@ -399,7 +399,7 @@ def test_capture_falls_back_to_batch_when_stream_dies(monkeypatch, sample_profil
     assert p._streaming_stt is False
     assert len(opens) >= 2  # capture reopened without the stream
     assert stt.stream_starts == 1 and stt.stream_closes >= 1
-    assert any("Live STT stream unavailable" in e for e in errors)
+    assert any("Потоковое распознавание недоступно" in e for e in errors)
 
 
 def test_partials_are_never_sent_to_cloud_stt(sample_profile):
@@ -453,7 +453,7 @@ def test_capture_gives_up_when_device_opens_but_never_reads(monkeypatch, sample_
 
     assert not worker.is_alive()  # used to retry forever at "1/5"
     assert p.audio.opens == capture._MAX_AUDIO_RETRIES + 1
-    assert any("Audio device lost after retries" in e for e in errors)
+    assert any("Аудиоустройство потеряно" in e for e in errors)
 
 
 class _ScriptedVad(FakeVAD):

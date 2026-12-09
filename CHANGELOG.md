@@ -4,6 +4,11 @@
 
 ### Added
 
+- Lesson mode (`APP_MODE=lesson`, or Settings → Режим): a Ukrainian online lesson is transcribed locally (Whisper `small`, `language=uk`); the global hotkey «Ответить» (`LESSON_HOTKEY`, default Ctrl+Shift+Q) or the button sends the last `LESSON_QUESTION_WINDOW_S` seconds to OpenRouter, which answers in Ukrainian only from the files in `MATERIALS_DIR` and cites the file and page. Earlier questions of the lesson go along as context
+- Materials folder: `.md`, `.txt` (UTF-8 / cp1251), `.pdf` (text layer; scans are reported) and `.docx` (headings, tables); extracted text is cached; materials over `LESSON_CONTEXT_TOKEN_BUDGET` are cut with a warning. Buttons «Файлы» / «Папка» / «Обновить»
+- `LESSON_OPENROUTER_MODEL` (a pinned `:free` model; `openrouter/free` picks a random free model per request) and `scripts/compare_free_models.py` to choose it on Ukrainian questions
+- Ukrainian Whisper hallucination filter and Cyrillic keyterms for `initial_prompt`
+- Clear message when the free OpenRouter limit (429) is hit, with the reset time
 - System tray icon (show/hide, Quit) and system-wide Ctrl+Shift+H hotkey (works while hidden)
 - Soniox API key field in Settings
 - `LLM_MAX_WAIT_FOR_SPEECH_END_S`: upper bound on waiting for VAD speech-end before the LLM call
@@ -12,6 +17,8 @@
 
 ### Changed
 
+- The interface is in Russian; GUI errors carry an explicit source instead of being matched by their English text
+- STT language comes from the mode instead of a hard-coded `"en"` in every engine
 - LLM context includes the answers suggested for earlier questions, so follow-ups ("can you elaborate?") build on them; Clear resets them
 - `SONIOX_MODEL` default is `stt-async-v6` (real-time model names are replaced with it)
 - Default / recommended STT path is local Whisper; Deepgram remains available but unused unless opted in (paid)

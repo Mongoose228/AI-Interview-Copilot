@@ -112,10 +112,10 @@ def _status_error(cls, code):
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
-        (_status_error(openai.AuthenticationError, 401), "API key"),
-        (_status_error(openai.APIStatusError, 402), "credits"),
-        (_status_error(openai.RateLimitError, 429), "rate limit"),
-        (openai.APIConnectionError(request=httpx.Request("POST", "https://x")), "network"),
+        (_status_error(openai.AuthenticationError, 401), "API-ключ"),
+        (_status_error(openai.APIStatusError, 402), "кредитов"),
+        (_status_error(openai.RateLimitError, 429), "лимит"),
+        (openai.APIConnectionError(request=httpx.Request("POST", "https://x")), "сети"),
     ],
 )
 async def test_api_errors_raise_readable_suggestion_error(monkeypatch, error, expected):

@@ -41,16 +41,16 @@ def _build_fallback(name: str) -> SttEngine:
         return GroqWhisperEngine()
     if name == "soniox":
         return SonioxEngine()
-    return WhisperEngine(model_size=config.WHISPER_MODEL, skip_if_unavailable=True)
+    return WhisperEngine(model_size=config.whisper_model, skip_if_unavailable=True)
 
 
 def _wrap_dual_path(engine: SttEngine, primary_name: str) -> SttEngine:
-    if not config.STT_DUAL_PATH_ENABLED:
+    if not config.dual_path_enabled:
         return engine
 
     provisional_size = config.STT_PROVISIONAL_MODEL
     # Avoid loading the same model twice when already on tiny.
-    if primary_name == "whisper" and config.WHISPER_MODEL == provisional_size:
+    if primary_name == "whisper" and config.whisper_model == provisional_size:
         logger.info("Dual-path skipped: WHISPER_MODEL already equals provisional model")
         return engine
 
@@ -65,7 +65,7 @@ def _wrap_dual_path(engine: SttEngine, primary_name: str) -> SttEngine:
         wrapped = DualPathSttEngine(final_engine=engine, provisional=local)
         logger.info(
             f"Dual-path STT enabled "
-            f"(final={primary_name}/{getattr(config, 'WHISPER_MODEL', '?')}, "
+            f"(final={primary_name}/{config.whisper_model}, "
             f"provisional={provisional_size})"
         )
         return wrapped

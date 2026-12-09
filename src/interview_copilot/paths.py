@@ -25,6 +25,12 @@ def get_context_dir() -> Path:
     return path
 
 
+def get_materials_dir() -> Path:
+    path = get_data_dir() / "materials"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def get_models_dir() -> Path:
     path = get_data_dir() / "models"
     path.mkdir(parents=True, exist_ok=True)

@@ -7,6 +7,7 @@ import dataclasses
 import time
 from typing import TYPE_CHECKING
 
+from .. import texts
 from ..config import config
 from ..logging_config import log_sensitive, logger
 from ..models import PipelineResult, StageTiming, SuggestionStatus, Transcript
@@ -24,8 +25,15 @@ async def process_transcript(
     transcript: Transcript,
     active_profile,
     history_snapshot: list[Transcript],
+    *,
+    suggest=None,
+    lesson: bool = False,
 ) -> None:
     """Translate the question and stream an answer; reports via pipeline callbacks.
+
+    Interview mode answers from ``active_profile`` and ``history_snapshot``. Lesson
+    mode (``lesson=True``) calls ``suggest(stream_callback)`` instead; without it
+    (no materials) the answer is skipped like a missing profile.
 
     Cancellation (a newer question arrived) reports INTERRUPTED/CANCELLED and re-raises;
     once the answer is complete, cancellation still delivers it (minus its translation).
@@ -72,13 +80,16 @@ async def process_transcript(
 
     async def timed_suggestion():
         start_t = time.time()
-        p._emit_status("Thinking…")
-        res = await suggester.get_suggestion(
-            history_snapshot,
-            active_profile,
-            stream_callback=stream_cb,
-            answers=dict(p.suggested_answers),
-        )
+        p._emit_status(texts.THINKING)
+        if lesson:
+            res = await suggest(stream_cb)
+        else:
+            res = await suggester.get_suggestion(
+                history_snapshot,
+                active_profile,
+                stream_callback=stream_cb,
+                answers=dict(p.suggested_answers),
+            )
         timings.append(
             StageTiming(
                 stage_name="AI_Suggestion",
@@ -94,7 +105,11 @@ async def process_transcript(
     suggestion_status = SuggestionStatus.PENDING
     if p._suggestions_disabled_reason == "no_key":
         suggestion_status = SuggestionStatus.SKIPPED_NO_KEY
-    elif p._suggestions_disabled_reason == "no_profile" or not active_profile:
+    elif lesson and suggest is None:
+        suggestion_status = SuggestionStatus.SKIPPED_NO_PROFILE  # no materials
+    elif not lesson and (
+        p._suggestions_disabled_reason == "no_profile" or not active_profile
+    ):
         suggestion_status = SuggestionStatus.SKIPPED_NO_PROFILE
     elif suggester.is_configured:
         suggestion_coro = timed_suggestion()
@@ -134,7 +149,7 @@ async def process_transcript(
         translation_ru = translation_res
     if isinstance(suggestion_res, BaseException):
         logger.error(f"Suggestion failed: {suggestion_res}")
-        p._emit_error(f"AI suggestion failed: {suggestion_res}", transient=True)
+        p._emit_error(texts.SUGGESTION_FAILED.format(error=suggestion_res), transient=True)
         suggestion_status = SuggestionStatus.FAILED
     else:
         suggestion = suggestion_res
@@ -178,7 +193,7 @@ async def process_transcript(
 
     deliver()
     if not p._pause_event.is_set():
-        p._emit_status("Listening…")
+        p._emit_status(texts.LISTENING)
 
 
 def display_result(result: PipelineResult, *, has_gui: bool) -> None:

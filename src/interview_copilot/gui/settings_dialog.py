@@ -1,4 +1,4 @@
-"""Minimal in-app settings for STT / API keys."""
+"""Minimal in-app settings: mode, API keys, STT and capture options."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from . import theme
 class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Settings — AI Interview Copilot")
+        self.setWindowTitle("Настройки — AI Interview Copilot")
         self.setMinimumWidth(460)
         self.setStyleSheet(theme.settings_dialog_style())
 
@@ -40,7 +40,7 @@ class SettingsDialog(QDialog):
             f"color: {theme.TEXT_PRIMARY}; font-size: 16px; font-weight: 600;"
         )
         layout.addWidget(brand)
-        subtitle = QLabel("Keys, STT backend, and capture options")
+        subtitle = QLabel("Режим, ключи, распознавание речи и захват звука")
         subtitle.setStyleSheet(theme.caption_style())
         layout.addWidget(subtitle)
 
@@ -56,13 +56,31 @@ class SettingsDialog(QDialog):
             hdr.setObjectName("SectionHeader")
             form.addRow(hdr)
 
-        section("API KEYS")
+        section("РЕЖИМ")
+
+        self.app_mode = QComboBox()
+        self.app_mode.addItem("Собеседование (английский, ответ на каждый вопрос)", "interview")
+        self.app_mode.addItem("Урок (украинский, ответ по материалам по клавише)", "lesson")
+        current_mode = settings.get("APP_MODE") or config.APP_MODE
+        self.app_mode.setCurrentIndex(max(0, self.app_mode.findData(current_mode)))
+        form.addRow("Режим", self.app_mode)
+
+        self.lesson_model = QLineEdit(
+            settings.get("LESSON_OPENROUTER_MODEL") or config.LESSON_OPENROUTER_MODEL
+        )
+        self.lesson_model.setPlaceholderText("например, google/gemma-4-31b-it:free")
+        self.lesson_model.setToolTip(
+            "Модель OpenRouter для режима урока. Бесплатные модели оканчиваются на :free"
+        )
+        form.addRow("Модель урока", self.lesson_model)
+
+        section("API-КЛЮЧИ")
 
         self.openrouter = QLineEdit(
             secrets.get("OPENROUTER_API_KEY") or config.OPENROUTER_API_KEY or ""
         )
         self.openrouter.setEchoMode(QLineEdit.Password)
-        self.openrouter.setPlaceholderText("Required for AI suggestions")
+        self.openrouter.setPlaceholderText("Нужен для ответов ИИ")
         self.deepgram = QLineEdit(
             secrets.get("DEEPGRAM_API_KEY") or config.DEEPGRAM_API_KEY or ""
         )
@@ -77,12 +95,12 @@ class SettingsDialog(QDialog):
         self.deepl.setEchoMode(QLineEdit.Password)
 
         form.addRow("OpenRouter", self.openrouter)
-        form.addRow("Deepgram (optional)", self.deepgram)
-        form.addRow("Groq (optional)", self.groq)
-        form.addRow("Soniox (optional)", self.soniox)
+        form.addRow("Deepgram (необяз.)", self.deepgram)
+        form.addRow("Groq (необяз.)", self.groq)
+        form.addRow("Soniox (необяз.)", self.soniox)
         form.addRow("DeepL", self.deepl)
 
-        section("SPEECH TO TEXT")
+        section("РАСПОЗНАВАНИЕ РЕЧИ")
 
         self.stt_backend = QComboBox()
         # Local first; cloud backends optional / paid — not recommended by default.
@@ -95,29 +113,29 @@ class SettingsDialog(QDialog):
         self.mic_device = QLineEdit(
             settings.get("AUDIO_MIC_DEVICE") or config.AUDIO_MIC_DEVICE or ""
         )
-        self.mic_device.setPlaceholderText("Mic device id (optional, dual-channel)")
+        self.mic_device.setPlaceholderText("id микрофона (необяз., двухканальный режим)")
 
-        form.addRow("STT backend", self.stt_backend)
-        form.addRow("Mic device id", self.mic_device)
+        form.addRow("Движок STT", self.stt_backend)
+        form.addRow("Микрофон (id)", self.mic_device)
         layout.addLayout(form)
 
-        opts_hdr = QLabel("OPTIONS")
+        opts_hdr = QLabel("ПАРАМЕТРЫ")
         opts_hdr.setObjectName("SectionHeader")
         layout.addWidget(opts_hdr)
 
         self.dual_path = QCheckBox(
-            "Fast provisional STT (tiny.en) + quality final (base.en / selected backend)"
+            "Быстрый предварительный текст (tiny.en) + точный финальный (собеседование)"
         )
         self.dual_path.setChecked(
             bool(settings.get("STT_DUAL_PATH_ENABLED", config.STT_DUAL_PATH_ENABLED))
         )
         self.dual_channel = QCheckBox(
-            "Also capture microphone (candidate) — skips LLM for mic speech"
+            "Слушать и микрофон — чтобы ваш голос не принимался за вопрос"
         )
         self.dual_channel.setChecked(
             bool(settings.get("AUDIO_DUAL_CHANNEL", config.AUDIO_DUAL_CHANNEL))
         )
-        self.denoise = QCheckBox("Light denoise")
+        self.denoise = QCheckBox("Лёгкое шумоподавление")
         self.denoise.setChecked(
             bool(settings.get("DSP_DENOISE_ENABLED", config.DSP_DENOISE_ENABLED))
         )
@@ -126,10 +144,9 @@ class SettingsDialog(QDialog):
         layout.addWidget(self.denoise)
 
         hint = QLabel(
-            "Recommended: STT = whisper (local, free). "
-            "Deepgram/Groq/Soniox are optional paid cloud backends. "
-            "API keys apply immediately; STT backend, fast provisional STT, "
-            "and microphone capture changes apply after restart."
+            "Рекомендуется STT = whisper (локально, бесплатно). Deepgram/Groq/Soniox — "
+            "необязательные платные облачные сервисы. Ключи и модель урока применяются "
+            "сразу; режим, движок STT, предварительный текст и микрофон — после перезапуска."
         )
         hint.setObjectName("HintLabel")
         hint.setWordWrap(True)
@@ -153,8 +170,12 @@ class SettingsDialog(QDialog):
             "SONIOX_API_KEY": self.soniox.text().strip(),
             "DEEPL_API_KEY": self.deepl.text().strip(),
         }
+        lesson_model = self.lesson_model.text().strip() or config.LESSON_OPENROUTER_MODEL
         prefs["settings"] = {
             **(prefs.get("settings") or {}),
+            # APP_MODE is only read at startup: the live config keeps the running mode.
+            "APP_MODE": self.app_mode.currentData(),
+            "LESSON_OPENROUTER_MODEL": lesson_model,
             "STT_BACKEND": self.stt_backend.currentText(),
             "STT_DUAL_PATH_ENABLED": self.dual_path.isChecked(),
             "AUDIO_DUAL_CHANNEL": self.dual_channel.isChecked(),
@@ -165,6 +186,7 @@ class SettingsDialog(QDialog):
         # Running engines only see new keys after InterviewPipeline.reload_api_keys().
         for key, value in prefs["secrets"].items():
             object.__setattr__(config, key, value or None)
+        object.__setattr__(config, "LESSON_OPENROUTER_MODEL", lesson_model)
         object.__setattr__(config, "STT_BACKEND", prefs["settings"]["STT_BACKEND"])
         object.__setattr__(
             config, "STT_DUAL_PATH_ENABLED", prefs["settings"]["STT_DUAL_PATH_ENABLED"]

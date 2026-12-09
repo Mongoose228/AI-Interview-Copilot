@@ -123,7 +123,7 @@ def test_hide_refused_without_recovery_path(window, monkeypatch):
     monkeypatch.setattr(window, "hide", lambda: hidden.append(True))
     window.hide_to_background()
     assert hidden == []
-    assert "Can't hide" in window.status_lbl.text()
+    assert "Нельзя скрыть" in window.status_lbl.text()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 MSG layout")
@@ -178,10 +178,19 @@ def test_settings_dialog_save_clears_and_sets_keys(monkeypatch):
     dlg.deleteLater()
 
 
-def test_error_source_tags():
-    from interview_copilot.gui.app import error_source
+def test_materials_summary_label():
+    from interview_copilot.gui.app import materials_summary
+    from interview_copilot.materials import MaterialFile, MaterialSection, render_materials
+    from interview_copilot.materials.library import MaterialsSnapshot
 
-    assert error_source("Audio device lost after retries: x") == "audio"
-    assert error_source("OpenRouter API key not set. Add it.") == "openrouter"
-    assert error_source("No candidate profile found.") == "profile"
-    assert error_source("Processing error: boom") is None
+    files = tuple(
+        MaterialFile(f"f{i}.md", (MaterialSection(f"f{i}.md", "", "текст " * 400),))
+        for i in range(2)
+    )
+    snapshot = MaterialsSnapshot(files, problems=(("scan.pdf", "нет текстового слоя"),))
+    label, tooltip = materials_summary(snapshot, render_materials(files, 100_000))
+    assert label.startswith("2 файла")
+    assert "scan.pdf: нет текстового слоя" in tooltip
+
+    label, _ = materials_summary(MaterialsSnapshot(), render_materials((), 1000))
+    assert label == "нет файлов"

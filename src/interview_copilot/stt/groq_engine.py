@@ -55,7 +55,7 @@ class GroqWhisperEngine(SttEngine):
         kwargs = {
             "model": self._model,
             "file": ("audio.wav", wav_bytes, "audio/wav"),
-            "language": "en",
+            "language": config.stt_language,
             "response_format": "verbose_json",
         }
         if self._prompt:
@@ -70,7 +70,7 @@ class GroqWhisperEngine(SttEngine):
         return Transcript(
             phrase_id=phrase.id,
             text_en=text,
-            language="en",
+            language=config.stt_language,
             confidence=0.0,
             stt_duration_s=ended - started,
             speaker=getattr(phrase, "speaker", "interviewer"),
@@ -102,7 +102,7 @@ class GroqWhisperEngine(SttEngine):
         return Transcript(
             phrase_id=phrase.id,
             text_en="",
-            language="en",
+            language=config.stt_language,
             confidence=0.0,
             stt_duration_s=time.time() - started,
             speaker=getattr(phrase, "speaker", "interviewer"),

@@ -30,6 +30,12 @@ tmp_ret = collect_all("onnxruntime")
 datas += tmp_ret[0]
 hiddenimports += tmp_ret[2]
 
+# Lesson materials: python-docx ships XML templates as package data.
+tmp_ret = collect_all("docx")
+datas += tmp_ret[0]
+hiddenimports += tmp_ret[2]
+hiddenimports += ["pypdf"]
+
 a = Analysis(
     ["src/interview_copilot/gui/app.py"],
     pathex=[],

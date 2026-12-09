@@ -209,7 +209,7 @@ class SileroVAD:
     def get_partial_snapshot(self) -> SpeechPhrase | None:
         """Return a non-destructive, throttled snapshot of the active phrase."""
         if (
-            not config.PARTIAL_TRANSCRIPTION_ENABLED
+            not config.partials_enabled
             or not self._vad_lib_available
             or not self._is_speaking
             or not self._phrase_buffer

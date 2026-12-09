@@ -3,7 +3,13 @@ from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from .paths import ensure_example_profile, find_env_file, get_context_dir, get_data_dir
+from .paths import (
+    ensure_example_profile,
+    find_env_file,
+    get_context_dir,
+    get_data_dir,
+    get_materials_dir,
+)
 
 
 def _default_context_dir() -> str:
@@ -95,6 +101,26 @@ class Settings(BaseSettings):
     TRANSLATION_BACKEND: Literal["none", "deepl", "nllb"] = "none"
     NLLB_MODEL: str = "facebook/nllb-200-distilled-600M"
 
+    # Application mode (changing it needs a restart):
+    # - interview: English interviewer, an answer for every question (profile-based);
+    # - lesson: Ukrainian online lesson, an answer on hotkey from the materials folder.
+    APP_MODE: Literal["interview", "lesson"] = "interview"
+    LESSON_STT_LANGUAGE: str = "uk"
+    # Multilingual Whisper model (the *.en models can't transcribe Ukrainian).
+    LESSON_WHISPER_MODEL: str = "small"
+    # Seconds of speech before the hotkey press that are sent as the question.
+    LESSON_QUESTION_WINDOW_S: float = 45.0
+    # Seconds of lesson transcript kept in memory.
+    LESSON_HISTORY_S: float = 600.0
+    # Earlier question/answer pairs of this lesson passed as context.
+    LESSON_PREVIOUS_QA: int = 3
+    LESSON_OPENROUTER_MODEL: str = "google/gemma-4-31b-it:free"
+    LESSON_MAX_LLM_TOKENS: int = 500
+    # Upper bound on material tokens sent with each question.
+    LESSON_CONTEXT_TOKEN_BUDGET: int = 120_000
+    LESSON_HOTKEY: str = "Ctrl+Shift+Q"
+    MATERIALS_DIR: str = ""
+
     # Application Settings
     CONTEXT_DIR: str = ""
     LOG_OBFUSCATION_ENABLED: bool = True
@@ -112,7 +138,43 @@ class Settings(BaseSettings):
         else:
             Path(self.CONTEXT_DIR).mkdir(parents=True, exist_ok=True)
             ensure_example_profile(Path(self.CONTEXT_DIR))
+        if not self.MATERIALS_DIR:
+            object.__setattr__(self, "MATERIALS_DIR", str(get_materials_dir()))
+        else:
+            Path(self.MATERIALS_DIR).mkdir(parents=True, exist_ok=True)
         get_data_dir()  # ensure exists
+
+    # --- values that depend on APP_MODE ------------------------------------------
+
+    @property
+    def is_lesson_mode(self) -> bool:
+        return self.APP_MODE == "lesson"
+
+    @property
+    def stt_language(self) -> str:
+        return self.LESSON_STT_LANGUAGE if self.is_lesson_mode else "en"
+
+    @property
+    def whisper_model(self) -> str:
+        return self.LESSON_WHISPER_MODEL if self.is_lesson_mode else self.WHISPER_MODEL
+
+    @property
+    def dual_path_enabled(self) -> bool:
+        # The provisional model is English-only, and lesson mode answers on hotkey:
+        # provisional text isn't worth the CPU the bigger multilingual model needs.
+        return self.STT_DUAL_PATH_ENABLED and not self.is_lesson_mode
+
+    @property
+    def partials_enabled(self) -> bool:
+        return self.PARTIAL_TRANSCRIPTION_ENABLED and not self.is_lesson_mode
+
+    @property
+    def llm_model(self) -> str:
+        return self.LESSON_OPENROUTER_MODEL if self.is_lesson_mode else self.OPENROUTER_MODEL
+
+    @property
+    def max_llm_tokens(self) -> int:
+        return self.LESSON_MAX_LLM_TOKENS if self.is_lesson_mode else self.MAX_LLM_TOKENS
 
 
 config = Settings()

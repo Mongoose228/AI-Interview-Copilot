@@ -4,31 +4,48 @@ import threading
 
 from PySide6.QtWidgets import QApplication
 
+from .. import texts
 from ..audio.soundcard_wasapi import SoundCardWASAPIBackend
 from ..logging_config import logger
+from ..materials import MaterialsLibrary
 from ..pipeline import InterviewPipeline
 from ..suggestion.profile_manager import ProfileManager
 from . import theme
 from .main_window import CopilotMainWindow
 from .signals import PipelineSignals
 
-_ERROR_SOURCES = (
-    ("Audio device lost", "audio"),
-    ("No candidate profile", "profile"),
-    ("OpenRouter API key not set", "openrouter"),
-    ("DeepL translation unavailable", "deepl"),
-)
-_OPENROUTER_MISSING = "OpenRouter API key not set. Add it in Settings or .env."
 _SHUTDOWN_TIMEOUT_S = 8.0
 _LOADING_SHUTDOWN_TIMEOUT_S = 3.0
 
 
-def error_source(msg: str) -> str | None:
-    """Tag pipeline errors so recovering one subsystem doesn't clear another's error."""
-    for prefix, source in _ERROR_SOURCES:
-        if msg.startswith(prefix):
-            return source
-    return None
+def materials_summary(snapshot, context) -> tuple[str, str]:
+    """Label and tooltip for the materials panel."""
+    if snapshot is None or snapshot.is_empty:
+        return "нет файлов", f"Папка: {config_materials_dir()}"
+    files = context.files_total
+    thousands = max(1, round(context.total_tokens / 1000))
+    label = f"{files} {_plural_files(files)} · ~{thousands} тыс. токенов"
+    if context.truncated:
+        label += f" (в запросе {context.files_included})"
+    lines = [f"Папка: {config_materials_dir()}"]
+    lines += [f"{name}: {problem}" for name, problem in snapshot.problems]
+    if snapshot.skipped:
+        lines.append("Неподдерживаемые файлы: " + ", ".join(snapshot.skipped[:10]))
+    return label, "\n".join(lines)
+
+
+def _plural_files(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return "файл"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return "файла"
+    return "файлов"
+
+
+def config_materials_dir() -> str:
+    from ..config import config
+
+    return config.MATERIALS_DIR
 
 
 def start_gui(device_id: str | None = None):
@@ -46,10 +63,15 @@ def start_gui(device_id: str | None = None):
     signals = PipelineSignals()
 
     window = CopilotMainWindow()
-    window.set_status("Loading models...")
+    window.set_status(
+        "Загрузка моделей… (первый запуск урока скачивает Whisper small — это займёт время)"
+        if config.is_lesson_mode
+        else "Загрузка моделей…"
+    )
     window.set_pipeline_ready(False)
     window.show()
     window.install_global_hotkey()
+    window.install_answer_hotkey()
     window.setup_tray()
 
     # Populate profile/device lists early
@@ -76,21 +98,33 @@ def start_gui(device_id: str | None = None):
     signals.suggestion_ready.connect(window.update_suggestion)
     signals.suggestion_token.connect(window.append_token)
 
-    def on_error_signal(msg: str, transient: bool = False):
-        window.set_error(msg, transient=transient, source=error_source(msg))
+    def on_error_signal(msg: str, transient: bool = False, source: str | None = None):
+        window.set_error(msg, transient=transient, source=source)
 
     signals.error_occurred.connect(on_error_signal)
     signals.status_changed.connect(window.set_status)
 
     def on_audio_status(is_connected: bool, msg: str):
         if is_connected:
-            window.clear_persistent_error(source="audio")
+            window.clear_persistent_error(source=texts.SRC_AUDIO)
             if not window.has_persistent_error:
                 window.set_status("")
         else:
-            window.set_error(msg, source="audio")
+            window.set_error(msg, source=texts.SRC_AUDIO)
 
     signals.audio_status_changed.connect(on_audio_status)
+
+    def on_lesson_line(line):
+        window.append_lesson_line(line.text)
+
+    def on_materials_loaded(snapshot, context):
+        label, tooltip = materials_summary(snapshot, context)
+        window.set_materials_summary(label, tooltip)
+        if not snapshot.is_empty and not context.truncated:
+            window.clear_persistent_error(source=texts.SRC_MATERIALS)
+
+    signals.lesson_line.connect(on_lesson_line)
+    signals.materials_loaded.connect(on_materials_loaded)
 
     pipeline_ref = []
     pipeline_ready = False
@@ -115,8 +149,8 @@ def start_gui(device_id: str | None = None):
             def on_token(phrase_id, token):
                 signals.suggestion_token.emit(phrase_id, token)
 
-            def on_error(msg, transient=False):
-                signals.error_occurred.emit(msg, transient)
+            def on_error(msg, transient=False, source=None):
+                signals.error_occurred.emit(msg, transient, source)
 
             def on_audio_status(is_connected, msg):
                 signals.audio_status_changed.emit(is_connected, msg)
@@ -132,6 +166,8 @@ def start_gui(device_id: str | None = None):
                 audio_status_callback=on_audio_status,
                 status_callback=on_status,
                 transcript_remove_callback=on_transcript_remove,
+                lesson_line_callback=signals.lesson_line.emit,
+                materials_callback=signals.materials_loaded.emit,
             )
 
             async def start_and_signal_ready():
@@ -156,20 +192,20 @@ def start_gui(device_id: str | None = None):
         pipeline = pipeline_ref[0]
         reload = getattr(pipeline, "reload_api_keys", None)
         if reload is None:
-            window.set_error("API keys saved. Restart to apply them.", transient=True)
+            window.set_error("Ключи сохранены. Перезапустите приложение.", transient=True)
             return
         try:
             reload()
         except Exception as e:
             logger.error(f"Failed to reload API keys: {e}")
-            window.set_error(f"Failed to apply API keys: {e}", transient=True)
+            window.set_error(f"Не удалось применить ключи: {e}", transient=True)
             return
         if pipeline.suggester.is_configured:
-            window.clear_persistent_error(source="openrouter")
+            window.clear_persistent_error(source=texts.SRC_OPENROUTER)
         else:
-            window.set_error(_OPENROUTER_MISSING, source="openrouter")
+            window.set_error(texts.OPENROUTER_MISSING, source=texts.SRC_OPENROUTER)
         if getattr(pipeline.translator, "is_available", False):
-            window.clear_persistent_error(source="deepl")
+            window.clear_persistent_error(source=texts.SRC_DEEPL)
 
     def on_pipeline_ready():
         nonlocal pipeline_ready, keys_reload_pending
@@ -202,10 +238,10 @@ def start_gui(device_id: str | None = None):
         if pipeline_ref:
             ok = pipeline_ref[0].set_active_profile(name)
             if not ok:
-                window.set_error(f"Failed to load profile: {name}", transient=True)
+                window.set_error(f"Не удалось загрузить профиль: {name}", transient=True)
             else:
-                window.clear_persistent_error(source="profile")
-                window.set_status(f"Profile: {name}")
+                window.clear_persistent_error(source=texts.SRC_PROFILE)
+                window.set_status(f"Профиль: {name}")
 
     def on_device_changed(new_id):
         nonlocal device_id
@@ -225,6 +261,35 @@ def start_gui(device_id: str | None = None):
         if pipeline_ref:
             pipeline_ref[0].clear_history()
 
+    def on_answer_requested():
+        if pipeline_ref:
+            pipeline_ref[0].request_answer()
+
+    def on_add_materials(paths):
+        try:
+            added = MaterialsLibrary(config.MATERIALS_DIR).add_files(paths)
+        except OSError as e:
+            window.set_error(f"Не удалось скопировать файлы: {e}", transient=True)
+            return
+        if added:
+            window.set_status(f"Добавлено файлов: {len(added)}. Читаю…")
+            on_reload_materials()
+
+    def on_open_materials_folder():
+        try:
+            os.startfile(config.MATERIALS_DIR)
+        except (AttributeError, OSError) as e:
+            window.set_error(f"Папка материалов: {config.MATERIALS_DIR} ({e})", transient=True)
+
+    def on_reload_materials():
+        if pipeline_ref:
+            window.set_materials_summary("читаю…")
+            pipeline_ref[0].reload_materials()
+
+    window.on_answer_requested = on_answer_requested
+    window.on_add_materials = on_add_materials
+    window.on_open_materials_folder = on_open_materials_folder
+    window.on_reload_materials = on_reload_materials
     window.on_profile_changed = on_profile_changed
     window.on_device_changed = on_device_changed
     window.on_pause_toggled = on_pause_toggled

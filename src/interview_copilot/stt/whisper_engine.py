@@ -9,9 +9,12 @@ from ..config import config
 from ..logging_config import logger
 from ..models import SpeechPhrase, Transcript
 from .base import SttEngine
+from .hallucinations import is_hallucination
 
 
 class WhisperEngine(SttEngine):
+    _language = "en"  # set per instance from config.stt_language
+
     def __init__(
         self,
         model_size: str | None = None,
@@ -19,8 +22,10 @@ class WhisperEngine(SttEngine):
         skip_if_unavailable: bool = False,
         device: str | None = None,
         compute_type: str | None = None,
+        language: str | None = None,
     ):
-        self._model_size = model_size or config.WHISPER_MODEL
+        self._model_size = model_size or config.whisper_model
+        self._language = language or config.stt_language
         self._device = device or config.WHISPER_DEVICE
         self._compute_type = compute_type or config.WHISPER_COMPUTE_TYPE
         self._initial_prompt: str | None = None
@@ -90,7 +95,7 @@ class WhisperEngine(SttEngine):
                 segments, _ = self._model.transcribe(
                     dummy_audio,
                     beam_size=config.WHISPER_BEAM_SIZE,
-                    language="en",
+                    language=self._language,
                     condition_on_previous_text=False,
                     temperature=0.0,
                     without_timestamps=True,
@@ -109,7 +114,7 @@ class WhisperEngine(SttEngine):
             return Transcript(
                 phrase_id=phrase.id,
                 text_en="",
-                language="en",
+                language=self._language,
                 confidence=0.0,
                 stt_duration_s=stt_duration,
                 speaker=speaker,
@@ -130,7 +135,7 @@ class WhisperEngine(SttEngine):
                 segments_gen, info = self._model.transcribe(
                     phrase.audio_data,
                     beam_size=config.WHISPER_BEAM_SIZE,
-                    language="en",
+                    language=self._language,
                     condition_on_previous_text=False,
                     vad_filter=False,
                     temperature=0.0,
@@ -169,22 +174,7 @@ class WhisperEngine(SttEngine):
                 full_text = " ".join(texts).strip()
 
                 text_lower = full_text.lower()
-                blacklist = {
-                    "thank you.",
-                    "thanks for watching!",
-                    "bye.",
-                    "you.",
-                    "...",
-                    "okay.",
-                    "so.",
-                    "thank you",
-                    "thanks for watching",
-                    "bye",
-                    "you",
-                    "okay",
-                    "so",
-                }
-                if text_lower in blacklist or not text_lower:
+                if is_hallucination(text_lower, self._language):
                     logger.debug(f"Dropped hallucination by blacklist: '{full_text}'")
                     return _blank(stt_duration)
 

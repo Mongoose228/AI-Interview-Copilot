@@ -86,7 +86,7 @@ def test_partial_and_final_upsert_same_card():
     widget = window._result_widgets[0]
 
     assert len(window._result_widgets) == 1
-    assert "Listening" in widget.lbl_ai.text()
+    assert "Слушаю" in widget.lbl_ai.text()
     assert "italic" in widget.lbl_en.styleSheet()
 
     final = PipelineResult(
@@ -102,7 +102,7 @@ def test_partial_and_final_upsert_same_card():
     assert len(window._result_widgets) == 1
     assert window._result_widgets[0] is widget
     assert "asyncio" in widget.lbl_en.text()
-    assert "Thinking" in widget.lbl_ai.text()
+    assert "Думаю" in widget.lbl_ai.text()
     assert "italic" not in widget.lbl_en.styleSheet()
 
     window.append_token(phrase_id, "Asyncio runs an event loop.")

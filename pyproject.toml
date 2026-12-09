@@ -25,6 +25,8 @@ dependencies = [
     "soxr>=0.5.0",
     "websocket-client>=1.8.0",
     "keyring>=25.0.0",
+    "pypdf==7.3.1",
+    "python-docx==1.2.0",
 ]
 
 [project.optional-dependencies]

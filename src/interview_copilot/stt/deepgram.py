@@ -41,7 +41,10 @@ class DeepgramEngine(SttEngine):
     ):
         self._api_key = api_key if api_key is not None else config.DEEPGRAM_API_KEY
         self._model = model or config.DEEPGRAM_MODEL
-        self._language = language or config.DEEPGRAM_LANGUAGE
+        default_language = (
+            config.stt_language if config.is_lesson_mode else config.DEEPGRAM_LANGUAGE
+        )
+        self._language = language or default_language
         self._keyterms: list[str] = []
         self._lock = threading.Lock()
         self._http: httpx.Client | None = None

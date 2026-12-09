@@ -5,6 +5,7 @@ from __future__ import annotations
 import queue
 from typing import TYPE_CHECKING
 
+from .. import texts
 from ..logging_config import logger
 from ..models import SpeechPhrase
 from ..stt.base import SttError
@@ -36,10 +37,10 @@ class SttWorker:
                 self.transcribe(phrase)
             except SttError as e:
                 logger.error(f"STT worker error: {e}")
-                p._emit_error(f"Transcription error: {e}", transient=True)
+                p._emit_error(texts.TRANSCRIPTION_ERROR.format(error=e), transient=True)
             except Exception as e:
                 logger.exception(f"STT worker error: {e}")
-                p._emit_error(f"Transcription error: {e}", transient=True)
+                p._emit_error(texts.TRANSCRIPTION_ERROR.format(error=e), transient=True)
             finally:
                 p.queues.mark_done(phrase)
         logger.info("STT thread stopped.")
@@ -53,7 +54,7 @@ class SttWorker:
             # Partials are UI-only snapshots taken every few hundred ms: never
             # send them to a cloud engine (billed per request, rate-limited).
             return
-        p._emit_status("Transcribing…")
+        p._emit_status(texts.TRANSCRIBING)
         p.queues.stt_busy.set()
         try:
             if phrase.is_final:
@@ -67,4 +68,4 @@ class SttWorker:
             p.queues.stt_busy.clear()
 
         if not p._publish_transcript(transcript) and not p._pause_event.is_set():
-            p._emit_status("Listening…")
+            p._emit_status(texts.LISTENING)

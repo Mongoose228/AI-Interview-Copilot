@@ -162,6 +162,17 @@ class FakeSuggester:
             await stream_callback(self.answer)
         return SuggestionResult(answer_en=self.answer) if self.answer else None
 
+    async def get_lesson_answer(
+        self, fragment, materials_text, previous=(), *, window_s=45, stream_callback=None
+    ):
+        self.lesson_calls = getattr(self, "lesson_calls", [])
+        self.lesson_calls.append((fragment, materials_text, list(previous)))
+        if self.error:
+            raise self.error
+        if stream_callback and self.answer:
+            await stream_callback(self.answer)
+        return SuggestionResult(answer_en=self.answer) if self.answer else None
+
 
 class FakeProfileManager:
     def __init__(self, profile: ProfileSnapshot | None = None):

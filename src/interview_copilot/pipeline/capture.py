@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING
 
+from .. import texts
 from ..audio.dsp import float32_to_pcm16, to_mono
 from ..audio.dual_capture import DualAudioCapture
 from ..config import config
@@ -56,10 +57,7 @@ class CaptureWorker:
         logger.info("Audio capture thread started.")
         if p._vad_init_error:
             logger.error("VAD unavailable, capture thread cannot produce results.")
-            p._emit_error(
-                "VAD model failed to load. "
-                "Speech detection is disabled. Check logs for details."
-            )
+            p._emit_error(texts.VAD_FAILED, source=texts.SRC_VAD)
             return
 
         p._device_id = device_id
@@ -126,8 +124,8 @@ class CaptureWorker:
                 self._fall_back_to_batch(str(e))
 
         if p._audio_status_callback:
-            p._audio_status_callback(True, "Audio capture active")
-        p._emit_status("Listening…")
+            p._audio_status_callback(True, texts.AUDIO_ACTIVE)
+        p._emit_status(texts.LISTENING)
         return stream_open
 
     def _fall_back_to_batch(self, reason: str) -> None:
@@ -135,12 +133,8 @@ class CaptureWorker:
         p = self._p
         logger.error(f"Streaming STT unavailable, using phrase-by-phrase STT: {reason}")
         p._streaming_stt = False
-        p._use_vad_partials = config.PARTIAL_TRANSCRIPTION_ENABLED
-        p._emit_error(
-            f"Live STT stream unavailable ({reason}). "
-            "Switched to phrase-by-phrase transcription.",
-            transient=True,
-        )
+        p._use_vad_partials = config.partials_enabled
+        p._emit_error(texts.STREAM_FALLBACK.format(reason=reason), transient=True)
 
     def _close(self, stream_open: bool) -> None:
         p = self._p
@@ -231,7 +225,7 @@ class CaptureWorker:
             Transcript(
                 phrase_id=phrase.id,
                 text_en="",
-                language="en",
+                language=config.stt_language,
                 confidence=0.0,
                 stt_duration_s=0.0,
                 speaker=phrase.speaker,
@@ -286,8 +280,8 @@ class CaptureWorker:
                 f"Audio capture failed after {_MAX_AUDIO_RETRIES} retries. Giving up."
             )
             if p._audio_status_callback:
-                p._audio_status_callback(False, f"Audio device lost: {error}")
-            p._emit_error(f"Audio device lost after retries: {error}")
+                p._audio_status_callback(False, texts.AUDIO_LOST.format(error=error))
+            p._emit_error(texts.AUDIO_LOST.format(error=error), source=texts.SRC_AUDIO)
             raise _GiveUp
 
         delay = _AUDIO_RETRY_BASE_DELAY * (2 ** (retries - 1))
@@ -297,7 +291,8 @@ class CaptureWorker:
         )
         if p._audio_status_callback:
             p._audio_status_callback(
-                False, f"Reconnecting... ({retries}/{_MAX_AUDIO_RETRIES})"
+                False,
+                texts.AUDIO_RECONNECTING.format(attempt=retries, total=_MAX_AUDIO_RETRIES),
             )
         # Release the device during the back-off; run()'s finally only runs afterwards.
         try:

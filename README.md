@@ -49,6 +49,27 @@ App data lives under `%APPDATA%\interview_copilot\`:
 | `window_state.json` | Overlay geometry + last audio device |
 | `user_prefs.json` | Settings-dialog prefs (secrets only if the keyring is unavailable) |
 
+## Lesson mode (Ukrainian)
+
+`APP_MODE=lesson` (or Settings → Режим, then restart) turns the overlay into a lesson
+assistant: the teacher's speech from an online lesson is transcribed locally in Ukrainian,
+and the hotkey **Ctrl+Shift+Q** (`LESSON_HOTKEY`, works system-wide) or the «Ответить»
+button sends the last ~45 s (`LESSON_QUESTION_WINDOW_S`) to OpenRouter. The answer is in
+Ukrainian, **only from your materials**, with the source file and page; if the materials
+don't cover it, the model says «У матеріалах цього немає».
+
+- **Materials** live in `%APPDATA%\interview_copilot\materials\` (`MATERIALS_DIR`):
+  `.pdf` (text layer only — scans are reported), `.docx`, `.md`, `.txt`. Add them with
+  «Файлы», open the folder with «Папка», rescan with «Обновить».
+- **Model:** `LESSON_OPENROUTER_MODEL`, a pinned free model (`…:free`). Free models allow
+  20 requests/min and 50/day (1000/day after buying 10 credits); one hotkey press is one
+  request. Pick a model with `python scripts/compare_free_models.py`.
+- **STT:** Whisper `small` (`LESSON_WHISPER_MODEL`, multilingual, downloaded on first
+  start); no provisional text in this mode.
+- Materials bigger than `LESSON_CONTEXT_TOKEN_BUDGET` are cut (a warning says how many
+  files fit). Plan and stage 2 (BM25 search, Ukrainian golden set):
+  [docs/lesson_mode_plan.md](docs/lesson_mode_plan.md).
+
 ## Speech-to-text backends
 
 Default is **local Whisper** (`STT_BACKEND=whisper`) — free, offline audio.
@@ -232,10 +253,11 @@ audio device → DSP      PhraseQueues            transcript_queue
 | `stt_worker.py` | STT thread: transcribes finals (main engine) and partials (provisional engine) |
 | `orchestrator.py` | Event loop: card upserts, debounce, merging segments, one LLM task at a time |
 | `processing.py` | Per question: translation + streamed suggestion → `PipelineResult` |
+| `lesson.py` | Lesson mode: running transcript the hotkey answers from |
 
 Other packages: `audio/` (WASAPI capture, DSP, dual capture), `vad/` (Silero ONNX),
 `stt/` (engines, factory, failover, dual-path), `suggestion/` (OpenRouter, profiles,
-prompt sanitizing), `translation/`, `gui/` (PySide6 overlay), `cli/`, `eval/` (WER harness).
+lesson prompts, prompt sanitizing), `materials/` (lesson files: PDF/DOCX/MD/TXT, cache), `translation/`, `gui/` (PySide6 overlay), `cli/`, `eval/` (WER harness).
 
 ## Development
 

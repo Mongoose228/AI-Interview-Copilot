@@ -98,7 +98,11 @@ class SonioxEngine(SttEngine):
             )["id"]
             job = self._request(
                 client, "POST", "/transcriptions", headers,
-                json={"model": self._model, "file_id": file_id, "language_hints": ["en"]},
+                json={
+                    "model": self._model,
+                    "file_id": file_id,
+                    "language_hints": [config.stt_language],
+                },
             )
             transcription_id = job["id"]
             job = self._wait_until_done(client, headers, job)
@@ -126,7 +130,7 @@ class SonioxEngine(SttEngine):
         return Transcript(
             phrase_id=phrase.id,
             text_en=text,
-            language="en",
+            language=config.stt_language,
             confidence=0.0,
             stt_duration_s=ended - started,
             speaker=getattr(phrase, "speaker", "interviewer"),
@@ -193,7 +197,7 @@ class SonioxEngine(SttEngine):
         return Transcript(
             phrase_id=phrase.id,
             text_en="",
-            language="en",
+            language=config.stt_language,
             confidence=0.0,
             stt_duration_s=time.time() - started,
             speaker=getattr(phrase, "speaker", "interviewer"),

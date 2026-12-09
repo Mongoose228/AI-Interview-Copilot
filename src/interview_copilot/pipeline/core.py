@@ -4,6 +4,9 @@ Threads and their modules:
 - capture thread  → ``capture.CaptureWorker``  (audio, VAD, streaming STT feed)
 - STT thread      → ``stt_worker.SttWorker``   (batch/partial transcription)
 - event loop      → ``orchestrator.TranscriptOrchestrator`` (cards, debounce, LLM)
+
+In lesson mode (``config.APP_MODE == "lesson"``) finals go to ``self.lesson`` instead
+of the LLM, and ``request_answer()`` (the hotkey) answers from ``self.materials``.
 """
 
 import asyncio
@@ -11,10 +14,17 @@ import threading
 import uuid
 from typing import Literal
 
+from .. import texts
 from ..audio.dual_capture import DualAudioCapture
 from ..audio.soundcard_wasapi import SoundCardWASAPIBackend
 from ..config import config
 from ..logging_config import logger
+from ..materials import (
+    MaterialsContext,
+    MaterialsLibrary,
+    MaterialsSnapshot,
+    render_materials,
+)
 from ..models import Transcript
 from ..stt.factory import build_stt_engine
 from ..stt.keyterms import build_initial_prompt, extract_keyterms
@@ -24,6 +34,7 @@ from ..translation.deepl import DeepLTranslator
 from ..translation.nllb import NLLBTranslator
 from ..vad.silero import SileroVAD
 from .capture import CaptureWorker
+from .lesson import LessonTranscript
 from .orchestrator import TranscriptOrchestrator
 from .phrase_queues import PhraseQueues
 from .stt_worker import SttWorker
@@ -38,6 +49,7 @@ class InterviewPipeline:
         translator=...,
         suggester=None,
         profile_mgr=None,
+        materials_library=None,
     ):
         if audio is not None:
             self.audio = audio
@@ -58,7 +70,9 @@ class InterviewPipeline:
 
         if translator is ...:
             self.translator = None
-            if config.TRANSLATION_BACKEND == "nllb":
+            if config.is_lesson_mode:
+                pass  # questions and answers are both Ukrainian: nothing to translate
+            elif config.TRANSLATION_BACKEND == "nllb":
                 self.translator = NLLBTranslator()
                 if not self.translator.is_available:
                     logger.error(
@@ -72,6 +86,14 @@ class InterviewPipeline:
 
         self.suggester = suggester or OpenRouterSuggester()
         self.profile_mgr = profile_mgr or ProfileManager()
+
+        # Lesson mode: running transcript + the materials answers come from.
+        self.lesson = LessonTranscript(config.LESSON_HISTORY_S)
+        self.materials_library = materials_library
+        if self.materials_library is None and config.is_lesson_mode:
+            self.materials_library = MaterialsLibrary(config.MATERIALS_DIR)
+        self.materials: MaterialsSnapshot | None = None
+        self.materials_context: MaterialsContext | None = None
 
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()  # set = paused
@@ -95,6 +117,8 @@ class InterviewPipeline:
         self._audio_status_callback = None
         self._error_callback = None
         self._status_callback = None
+        self._lesson_line_callback = None
+        self._materials_callback = None
 
         self.transcript_history: list[Transcript] = []
         # Question phrase_id -> answer suggested for it (context for follow-ups).
@@ -116,6 +140,8 @@ class InterviewPipeline:
         audio_status_callback,
         status_callback=None,
         transcript_remove_callback=None,
+        lesson_line_callback=None,
+        materials_callback=None,
     ):
         self._transcript_callback = transcript_callback
         self._suggestion_callback = suggestion_callback
@@ -124,11 +150,16 @@ class InterviewPipeline:
         self._audio_status_callback = audio_status_callback
         self._status_callback = status_callback
         self._transcript_remove_callback = transcript_remove_callback
+        self._lesson_line_callback = lesson_line_callback
+        self._materials_callback = materials_callback
 
-    def _emit_error(self, msg: str, *, transient: bool = False):
+    def _emit_error(
+        self, msg: str, *, transient: bool = False, source: str | None = None
+    ) -> None:
+        """``source`` tags a persistent error so recovering that subsystem clears it."""
         if self._error_callback:
             try:
-                self._error_callback(msg, transient=transient)
+                self._error_callback(msg, transient=transient, source=source)
             except TypeError:
                 self._error_callback(msg)
 
@@ -153,8 +184,9 @@ class InterviewPipeline:
     def _apply_profile_to_stt(self, profile_text: str) -> None:
         if not config.STT_KEYTERMS_FROM_PROFILE:
             return
-        terms = extract_keyterms(profile_text)
-        prompt = build_initial_prompt(profile_text)
+        language = config.stt_language
+        terms = extract_keyterms(profile_text, language=language)
+        prompt = build_initial_prompt(profile_text, language=language)
         try:
             self.stt.set_keyterms(terms)
             self.stt.set_initial_prompt(prompt)
@@ -170,7 +202,7 @@ class InterviewPipeline:
         )
         # Cloud streaming owns finals and interim partials; VAD phrases are not transcribed.
         self._use_vad_partials = (
-            config.PARTIAL_TRANSCRIPTION_ENABLED and not self._streaming_stt
+            config.partials_enabled and not self._streaming_stt
         )
 
     def reload_api_keys(self) -> None:
@@ -265,6 +297,7 @@ class InterviewPipeline:
     def _clear_history_now(self) -> None:
         if self._orchestrator is not None:
             self._orchestrator.reset()
+        self.lesson.clear()
         self.transcript_history.clear()
         self.suggested_answers.clear()
         self._tokens_seen.clear()
@@ -273,14 +306,76 @@ class InterviewPipeline:
 
     def pause_capture(self):
         self._pause_event.set()
-        self._emit_status("Paused")
+        self._emit_status(texts.PAUSED)
 
     def resume_capture(self):
         # Capture reopens on resume: give a stream that was lost earlier another try.
         self._refresh_streaming_mode()
         self._pause_event.clear()
         self._restart_capture.set()
-        self._emit_status("Listening…")
+        self._emit_status(texts.LISTENING)
+
+    # --- lesson mode ------------------------------------------------------------------
+
+    def request_answer(self) -> None:
+        """Hotkey: answer the teacher's latest question; safe from any thread."""
+        def answer() -> None:
+            if self._orchestrator is None:
+                # Models or materials are still loading: say so instead of ignoring it.
+                self._emit_status(texts.NOT_READY)
+            else:
+                self._orchestrator.request_answer()
+
+        if self._loop is None or not self._loop.is_running():
+            self._emit_status(texts.NOT_READY)
+        else:
+            self._call_on_loop(answer)
+
+    def reload_materials(self) -> None:
+        """Rescan the materials folder (off the GUI thread); safe from any thread."""
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            self._apply_materials(self.materials_library.load())
+            return
+
+        def schedule() -> None:
+            task = asyncio.ensure_future(self._reload_materials_async())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+
+        self._call_on_loop(schedule)
+
+    async def _reload_materials_async(self) -> None:
+        try:
+            snapshot = await asyncio.to_thread(self.materials_library.load)
+        except Exception as e:
+            logger.error(f"Failed to load materials: {e}")
+            self._emit_error(f"Не удалось прочитать материалы: {e}", source=texts.SRC_MATERIALS)
+            return
+        self._apply_materials(snapshot)
+
+    def _apply_materials(self, snapshot: MaterialsSnapshot) -> None:
+        context = render_materials(snapshot.files, config.LESSON_CONTEXT_TOKEN_BUDGET)
+        self.materials = snapshot
+        self.materials_context = context
+        # Terms from the materials help Whisper spell names and abbreviations.
+        self._apply_profile_to_stt(snapshot.text[:200_000])
+        if snapshot.is_empty:
+            self._emit_error(texts.NO_MATERIALS, source=texts.SRC_MATERIALS)
+        elif context.truncated:
+            self._emit_error(
+                texts.materials_truncated(context.files_included, context.files_total),
+                source=texts.SRC_MATERIALS,
+            )
+        if self._materials_callback:
+            self._materials_callback(snapshot, context)
+
+    def _call_on_loop(self, fn) -> None:
+        loop = self._loop
+        if loop is not None and loop.is_running() and not _on_loop_thread(loop):
+            loop.call_soon_threadsafe(fn)
+        elif loop is not None and loop.is_running():
+            fn()
 
     def change_device(self, device_id: str | None):
         self._device_id = device_id
@@ -303,12 +398,20 @@ class InterviewPipeline:
         self._loop = asyncio.get_running_loop()
         self.transcript_queue = asyncio.Queue()
 
+        if config.is_lesson_mode and self.materials_library is not None:
+            try:
+                snapshot = await asyncio.to_thread(self.materials_library.load)
+            except Exception as e:
+                logger.error(f"Failed to load materials: {e}")
+                snapshot = MaterialsSnapshot()
+            self._apply_materials(snapshot)
+
         # Load profile for keyterms before capture starts.
         with self._profile_lock:
             if self._active_profile is None:
                 self._active_profile = self.profile_mgr.load_active_profile()
             profile = self._active_profile
-        if profile:
+        if profile and not config.is_lesson_mode:
             self._apply_profile_to_stt(profile.content)
 
         t_cap = threading.Thread(

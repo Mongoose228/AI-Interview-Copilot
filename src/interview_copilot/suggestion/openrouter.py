@@ -1,6 +1,7 @@
 import re
+import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 import httpx
 import openai
@@ -9,6 +10,7 @@ from openai import AsyncOpenAI
 from ..config import config
 from ..logging_config import logger
 from ..models import ProfileSnapshot, SuggestionResult, Transcript
+from .lesson_prompt import build_lesson_system_prompt, build_lesson_user_prompt
 from .sanitize import sanitize_for_prompt
 
 # Explicit uncertainty phrases only (word-boundary aware)
@@ -55,27 +57,44 @@ class SuggestionError(Exception):
     """OpenRouter request failed; the message is short enough to show in the GUI."""
 
 
-def _describe_error(e: Exception) -> str:
+def _describe_error(e: Exception, model: str = "") -> str:
     if isinstance(e, openai.AuthenticationError):
-        return "OpenRouter rejected the API key (401). Check it in Settings."
+        return "OpenRouter отклонил API-ключ (401). Проверьте его в настройках."
     if isinstance(e, openai.APIStatusError) and e.status_code == 402:
-        return "OpenRouter: insufficient credits (402)."
+        return "OpenRouter: недостаточно кредитов (402)."
     if isinstance(e, openai.RateLimitError):
-        return "OpenRouter rate limit reached (429). Try again shortly."
+        reset = _rate_limit_reset(e)
+        if model.endswith(":free"):
+            return (
+                "Исчерпан лимит бесплатных запросов OpenRouter "
+                "(20 в минуту, 50 в день без купленных кредитов)" + reset + "."
+            )
+        return "Превышен лимит запросов OpenRouter (429)" + reset + "."
     if isinstance(e, openai.APITimeoutError):
-        return "OpenRouter request timed out."
+        return "OpenRouter не ответил вовремя."
     if isinstance(e, openai.APIConnectionError):
-        return "Cannot reach OpenRouter (network error)."
+        return "Нет связи с OpenRouter (ошибка сети)."
     if isinstance(e, openai.APIStatusError):
-        return f"OpenRouter error {e.status_code}: {e.message}"
-    return f"OpenRouter request failed: {e}"
+        return f"Ошибка OpenRouter {e.status_code}: {e.message}"
+    return f"Запрос к OpenRouter не удался: {e}"
+
+
+def _rate_limit_reset(e: Exception) -> str:
+    """", сброс в HH:MM" from the X-RateLimit-Reset header (epoch ms), if present."""
+    response = getattr(e, "response", None)
+    headers = getattr(response, "headers", None) or {}
+    try:
+        reset_ms = int(headers.get("X-RateLimit-Reset"))
+    except (TypeError, ValueError):
+        return ""
+    return ", сброс в " + time.strftime("%H:%M", time.localtime(reset_ms / 1000))
 
 
 class OpenRouterSuggester:
     def __init__(self):
         self._api_key = config.OPENROUTER_API_KEY
         self._base_url = config.OPENROUTER_BASE_URL
-        self._model = config.OPENROUTER_MODEL
+        self._model = config.llm_model
         self._client = None
 
         if not self._api_key:
@@ -186,6 +205,41 @@ class OpenRouterSuggester:
             "Provide a suggested response to the CURRENT question only."
         )
 
+        result = await self._stream_completion(system_prompt, user_prompt, stream_callback)
+        if result is None:
+            return None
+        return SuggestionResult(
+            answer_en=result.answer_en,
+            has_hedging=_detect_needs_verification(result.answer_en),
+        )
+
+    async def get_lesson_answer(
+        self,
+        fragment: str,
+        materials_text: str,
+        previous: Sequence[tuple[str, str]] = (),
+        *,
+        window_s: float = 45,
+        stream_callback: Callable[[str], Awaitable[None]] | None = None,
+    ) -> SuggestionResult | None:
+        """Answer the teacher's last question in ``fragment`` from the materials.
+
+        Raises ``SuggestionError`` when the request fails.
+        """
+        if not self._client or not fragment.strip():
+            return None
+        return await self._stream_completion(
+            build_lesson_system_prompt(materials_text),
+            build_lesson_user_prompt(fragment, previous, window_s=window_s),
+            stream_callback,
+        )
+
+    async def _stream_completion(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        stream_callback: Callable[[str], Awaitable[None]] | None,
+    ) -> SuggestionResult | None:
         try:
             response_stream = await self._client.chat.completions.create(
                 model=self._model,
@@ -203,7 +257,7 @@ class OpenRouterSuggester:
                     {"role": "user", "content": user_prompt},
                 ],
                 temperature=0.2,
-                max_tokens=config.MAX_LLM_TOKENS,
+                max_tokens=config.max_llm_tokens,
                 stream=True,
                 extra_body={"provider": {"sort": "throughput"}},
             )
@@ -231,17 +285,14 @@ class OpenRouterSuggester:
                 return None
             if finish_reason == "length":
                 logger.warning(
-                    f"Suggestion cut off at MAX_LLM_TOKENS={config.MAX_LLM_TOKENS}"
+                    f"Suggestion cut off at max_tokens={config.max_llm_tokens}"
                 )
                 if stream_callback:
                     await stream_callback(_TRUNCATION_MARK)
                 full_text += _TRUNCATION_MARK
 
-            return SuggestionResult(
-                answer_en=full_text,
-                has_hedging=_detect_needs_verification(full_text)
-            )
+            return SuggestionResult(answer_en=full_text)
 
         except Exception as e:
             logger.error(f"OpenRouter Suggestion failed: {e}")
-            raise SuggestionError(_describe_error(e)) from e
+            raise SuggestionError(_describe_error(e, self._model)) from e

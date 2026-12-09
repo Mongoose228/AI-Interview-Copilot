@@ -1,4 +1,8 @@
-"""Async orchestration: transcripts → cards, debounce/merge → one LLM task at a time."""
+"""Async orchestration: transcripts → cards, debounce/merge → one LLM task at a time.
+
+Lesson mode: finals only extend the lesson transcript; the hotkey
+(``request_answer``) turns its last seconds into a question card.
+"""
 
 from __future__ import annotations
 
@@ -8,10 +12,12 @@ import uuid
 from collections import deque
 from typing import TYPE_CHECKING
 
+from .. import texts
 from ..config import config
 from ..logging_config import logger
 from ..models import PipelineResult, SuggestionStatus, Transcript
 from ..suggestion.phrase_filter import is_filler
+from .lesson import LessonLine
 from .processing import process_transcript
 
 if TYPE_CHECKING:
@@ -39,6 +45,7 @@ class TranscriptOrchestrator:
         self._llm_task: asyncio.Task | None = None
         self._llm_card_id: uuid.UUID | None = None  # card the in-flight LLM task answers
         self._debounce_task: asyncio.Task | None = None
+        self._answer_task: asyncio.Task | None = None  # lesson: waiting for question end
         self._latest_partial_revisions: dict = {}
         self._first_partial_cards: set = set()
         # STT phrase id -> card id it was displayed on (for cleanup on empty finals).
@@ -69,7 +76,7 @@ class TranscriptOrchestrator:
                 self._handle(transcript)
             except Exception as e:
                 logger.error(f"Orchestrator processing error: {e}")
-                p._emit_error(f"Processing error: {e}", transient=True)
+                p._emit_error(texts.PROCESSING_ERROR.format(error=e), transient=True)
 
         for task in list(p._background_tasks):
             task.cancel()
@@ -83,27 +90,22 @@ class TranscriptOrchestrator:
 
         if not p.suggester.is_configured:
             p._suggestions_disabled_reason = "no_key"
-            p._emit_error("OpenRouter API key not set. Add it in Settings or .env.")
-        elif not active_profile:
+            p._emit_error(texts.OPENROUTER_MISSING, source=texts.SRC_OPENROUTER)
+        elif not active_profile and not config.is_lesson_mode:
             p._suggestions_disabled_reason = "no_profile"
-            p._emit_error(
-                "No candidate profile found. Create a .md file in the context directory."
-            )
+            p._emit_error(texts.NO_PROFILE, source=texts.SRC_PROFILE)
 
+        if config.is_lesson_mode:
+            return  # no translation in lesson mode
         if config.TRANSLATION_BACKEND == "deepl":
             if not p.translator or not getattr(p.translator, "is_available", False):
-                p._emit_error(
-                    "DeepL translation unavailable. "
-                    "Set DEEPL_API_KEY or use TRANSLATION_BACKEND=none."
-                )
+                p._emit_error(texts.DEEPL_UNAVAILABLE, source=texts.SRC_DEEPL)
         elif (
             config.TRANSLATION_BACKEND == "nllb"
             and p.translator
             and not p.translator.is_available
         ):
-            p._emit_error(
-                "NLLB translation unavailable. Install with: pip install -e '.[nllb]'"
-            )
+            p._emit_error(texts.NLLB_UNAVAILABLE, source=texts.SRC_DEEPL)
 
     def reset(self) -> None:
         """Drop the question in progress and its answer (the user cleared the cards).
@@ -111,7 +113,7 @@ class TranscriptOrchestrator:
         Runs on the event loop. Cards shown just before the GUI cleared its view may
         still be queued in the GUI, so they are removed explicitly.
         """
-        for task in (self._debounce_task, self._llm_task):
+        for task in (self._debounce_task, self._llm_task, self._answer_task):
             if task and not task.done():
                 task.cancel()
         stale_cards = {
@@ -130,6 +132,9 @@ class TranscriptOrchestrator:
     # --- transcript handling (event loop) --------------------------------------
 
     def _handle(self, transcript: Transcript) -> None:
+        if config.is_lesson_mode:
+            self._on_lesson_transcript(transcript)
+            return
         has_text = bool(transcript.text_en and transcript.text_en.strip())
         if not has_text:
             if transcript.is_final:
@@ -200,6 +205,71 @@ class TranscriptOrchestrator:
                 f"{max(0.0, visible_at - transcript.stt_ended_at):.3f}s"
             )
         self._restart_debounce()
+
+    # --- lesson mode -------------------------------------------------------------
+
+    def _on_lesson_transcript(self, transcript: Transcript) -> None:
+        """Finals extend the lesson transcript; nothing goes to the LLM until the hotkey."""
+        if not transcript.is_final:
+            return
+        line = self._p.lesson.add(transcript)
+        if line and self._p._lesson_line_callback:
+            self._p._lesson_line_callback(line)
+
+    def request_answer(self) -> None:
+        """Hotkey pressed: wait for the phrase in progress, then answer (event loop)."""
+        if self._answer_task and not self._answer_task.done():
+            return  # already waiting for this question to finish
+        task = asyncio.create_task(self._answer_lesson_question())
+        self._answer_task = task
+        self._p._background_tasks.add(task)
+        task.add_done_callback(self._p._background_tasks.discard)
+
+    async def _answer_lesson_question(self) -> None:
+        p = self._p
+        pressed_at = time.time()
+        if self._question_still_open():
+            p._emit_status(texts.WAITING_FOR_QUESTION_END)
+        # The teacher may still be finishing the question, or its last phrase may
+        # still be in STT: include it (bounded, the lesson goes on after the question).
+        await self._wait_for_question_end()
+
+        lines = p.lesson.window(
+            config.LESSON_QUESTION_WINDOW_S, now=max(pressed_at, time.time())
+        )
+        if not lines:
+            p._emit_status(texts.NO_LESSON_SPEECH)
+            return
+
+        question = lesson_question(lines)
+        card_id = question.phrase_id
+        self._append_history(question)
+        previous = [
+            (t.text_en, p.suggested_answers.get(t.phrase_id, ""))
+            for t in p.transcript_history[-(config.LESSON_PREVIOUS_QA + 1) : -1]
+        ]
+        self._show_card(card_id, question.text_en, provisional=False)
+
+        context = p.materials_context
+        materials_text = context.text if context else ""
+        suggester = p.suggester
+
+        async def suggest(stream_callback):
+            return await suggester.get_lesson_answer(
+                question.text_en,
+                materials_text,
+                previous,
+                window_s=config.LESSON_QUESTION_WINDOW_S,
+                stream_callback=stream_callback,
+            )
+
+        self._start_llm_task(
+            card_id,
+            process_transcript(
+                p, question, None, [], suggest=suggest if materials_text else None,
+                lesson=True,
+            ),
+        )
 
     # --- cards -------------------------------------------------------------------
 
@@ -299,16 +369,7 @@ class TranscriptOrchestrator:
             f"({len(merged.text_en)} chars)"
         )
 
-        if self._llm_task and not self._llm_task.done():
-            self._llm_task.cancel()
-
-        p.transcript_history.append(merged)
-        if len(p.transcript_history) > _MAX_HISTORY:
-            p.transcript_history = p.transcript_history[-_MAX_HISTORY:]
-            kept = {t.phrase_id for t in p.transcript_history}
-            p.suggested_answers = {
-                k: v for k, v in p.suggested_answers.items() if k in kept
-            }
+        self._append_history(merged)
         history_snapshot = list(p.transcript_history[-_HISTORY_FOR_LLM:])
 
         with p._profile_lock:
@@ -316,8 +377,27 @@ class TranscriptOrchestrator:
 
         # Final upsert keeps the same card used by partial/final STT.
         self._show_card(card_id, merged.text_en, provisional=False)
+        self._start_llm_task(
+            card_id, process_transcript(p, merged, profile, history_snapshot)
+        )
 
-        task = asyncio.create_task(process_transcript(p, merged, profile, history_snapshot))
+    def _append_history(self, question: Transcript) -> None:
+        """Keep the last ``_MAX_HISTORY`` questions and the answers to them."""
+        p = self._p
+        p.transcript_history.append(question)
+        if len(p.transcript_history) > _MAX_HISTORY:
+            p.transcript_history = p.transcript_history[-_MAX_HISTORY:]
+            kept = {t.phrase_id for t in p.transcript_history}
+            p.suggested_answers = {
+                k: v for k, v in p.suggested_answers.items() if k in kept
+            }
+
+    def _start_llm_task(self, card_id, coro) -> None:
+        """Run the answer for ``card_id``; a newer question cancels the previous one."""
+        p = self._p
+        if self._llm_task and not self._llm_task.done():
+            self._llm_task.cancel()
+        task = asyncio.create_task(coro)
         self._llm_task = task
         self._llm_card_id = card_id
         p._background_tasks.add(task)
@@ -329,11 +409,26 @@ class TranscriptOrchestrator:
                 exc = t.exception()
                 if exc and not isinstance(exc, asyncio.CancelledError):
                     logger.error(f"Task failed with error: {exc}")
-                    p._emit_error(f"Task error: {exc}", transient=True)
+                    p._emit_error(texts.TASK_ERROR.format(error=exc), transient=True)
             except asyncio.CancelledError:
                 pass
 
         task.add_done_callback(on_task_done)
+
+
+def lesson_question(lines: list[LessonLine]) -> Transcript:
+    """The lesson fragment sent as one question (a new card id)."""
+    return Transcript(
+        phrase_id=uuid.uuid4(),
+        text_en=" ".join(line.text for line in lines),
+        language=config.stt_language,
+        confidence=1.0,
+        stt_duration_s=0.0,
+        is_final=True,
+        speech_started_at=lines[0].started_at,
+        speech_ended_at=lines[-1].ended_at,
+        audio_duration_s=max(0.0, lines[-1].ended_at - lines[0].started_at),
+    )
 
 
 def merge_segments(segments: list[Transcript], card_id) -> Transcript:

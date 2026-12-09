@@ -2,6 +2,7 @@ import ctypes
 import html
 import json
 import sys
+from collections import deque
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
@@ -9,6 +10,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QGraphicsOpacityEffect,
     QHBoxLayout,
@@ -24,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..config import config
 from ..logging_config import logger
 from ..models import PipelineResult, SuggestionStatus
 from ..paths import get_window_state_path
@@ -32,13 +35,51 @@ from .privacy_banner import PrivacyBanner
 
 _MAX_RESULT_CARDS = 50
 _TRANSIENT_MS = 7000
-_PROFILE_PLACEHOLDER = "— select profile —"
+_PROFILE_PLACEHOLDER = "— выберите профиль —"
+_LESSON_LINES_SHOWN = 4
+_LESSON_FRAGMENT_CHARS = 320
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
-_HOTKEY_ID = 0xC0B1
+_HOTKEY_ID = 0xC0B1  # Ctrl+Shift+H: show/hide
+_ANSWER_HOTKEY_ID = 0xC0B2  # lesson mode: answer the last question
+_MOD_ALT = 0x0001
 _MOD_CONTROL = 0x0002
 _MOD_SHIFT = 0x0004
+_MOD_WIN = 0x0008
 _MOD_NOREPEAT = 0x4000
 _WM_HOTKEY = 0x0312
+_MODIFIERS = {
+    "ctrl": _MOD_CONTROL,
+    "control": _MOD_CONTROL,
+    "shift": _MOD_SHIFT,
+    "alt": _MOD_ALT,
+    "win": _MOD_WIN,
+}
+_VK_NAMES = {"space": 0x20, "enter": 0x0D, "tab": 0x09}
+
+
+def parse_hotkey(sequence: str) -> tuple[int, int] | None:
+    """"Ctrl+Shift+Q" -> (RegisterHotKey modifiers, virtual-key code); None if invalid.
+
+    Supports Ctrl/Shift/Alt/Win plus a letter, digit, F1–F24, Space, Enter or Tab.
+    """
+    parts = [part.strip().lower() for part in (sequence or "").split("+") if part.strip()]
+    if len(parts) < 2:
+        return None  # a bare key would swallow normal typing system-wide
+    mods = 0
+    for part in parts[:-1]:
+        if part not in _MODIFIERS:
+            return None
+        mods |= _MODIFIERS[part]
+    key = parts[-1]
+    if len(key) == 1 and (key.isascii() and key.isalnum()):
+        vk = ord(key.upper())
+    elif key in _VK_NAMES:
+        vk = _VK_NAMES[key]
+    elif key.startswith("f") and key[1:].isdigit() and 1 <= int(key[1:]) <= 24:
+        vk = 0x70 + int(key[1:]) - 1
+    else:
+        return None
+    return mods, vk
 
 
 def _esc(text: str) -> str:
@@ -48,9 +89,11 @@ def _esc(text: str) -> str:
 class ResultWidget(QFrame):
     """A widget to display a single pipeline result."""
 
-    def __init__(self, result: PipelineResult, parent=None):
+    def __init__(self, result: PipelineResult, parent=None, *, lesson: bool = False):
         super().__init__(parent)
         self.phrase_id = result.id
+        self._lesson = lesson
+        self._question_tag = "УРОК" if lesson else "EN"
         self.setObjectName("ResultWidget")
         self.setStyleSheet(theme.result_card_style())
 
@@ -75,7 +118,7 @@ class ResultWidget(QFrame):
         self.line.setStyleSheet(theme.divider_style())
         layout.addWidget(self.line)
 
-        self.lbl_ai = QLabel("<i>Thinking...</i>")
+        self.lbl_ai = QLabel("<i>Думаю…</i>")
         self.lbl_ai.setWordWrap(True)
         self.lbl_ai.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.lbl_ai.setStyleSheet(
@@ -93,10 +136,10 @@ class ResultWidget(QFrame):
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 2, 0, 0)
         btn_row.addStretch()
-        self.copy_btn = QPushButton("Copy")
+        self.copy_btn = QPushButton("Копировать")
         self.copy_btn.setFixedHeight(24)
         self.copy_btn.setCursor(Qt.PointingHandCursor)
-        self.copy_btn.setToolTip("Copy suggestion to clipboard")
+        self.copy_btn.setToolTip("Скопировать ответ в буфер обмена")
         self.copy_btn.setStyleSheet(theme.copy_button_style())
         self.copy_btn.clicked.connect(self._copy_suggestion)
         self.copy_btn.setVisible(False)
@@ -121,24 +164,29 @@ class ResultWidget(QFrame):
         self._fade_anim = anim
 
     def _set_ai_text(self, body: str, *, suffix: str = "") -> None:
-        self.lbl_ai.setText(f"{theme.tag_html('AI', theme.ACCENT)}{suffix}&nbsp; {body}")
+        self.lbl_ai.setText(f"{theme.tag_html('ИИ', theme.ACCENT)}{suffix}&nbsp; {body}")
 
     def update_transcript(self, result: PipelineResult):
         """Update provisional/final transcript without replacing the card."""
-        self.lbl_en.setText(f"{theme.tag_html('EN')}&nbsp; {_esc(result.transcript)}")
+        text = result.transcript or ""
+        if self._lesson and len(text) > _LESSON_FRAGMENT_CHARS:
+            # The question is at the end of the fragment; the full text is in the tooltip.
+            self.lbl_en.setToolTip(text)
+            text = "…" + text[-_LESSON_FRAGMENT_CHARS:].lstrip()
+        self.lbl_en.setText(f"{theme.tag_html(self._question_tag)}&nbsp; {_esc(text)}")
         if result.is_provisional:
             self.lbl_en.setStyleSheet(
                 f"color: {theme.TEXT_PROVISIONAL}; font-size: 13px; font-style: italic;"
             )
             if not self.current_suggestion_text:
-                self.lbl_ai.setText("<i>Listening...</i>")
+                self.lbl_ai.setText("<i>Слушаю…</i>")
                 self.lbl_ai.setStyleSheet(
                     f"color: {theme.TEXT_MUTED}; font-size: 13px; font-style: italic;"
                 )
         else:
             self.lbl_en.setStyleSheet(f"color: {theme.TEXT_SECONDARY}; font-size: 13px;")
             if not self.current_suggestion_text:
-                self.lbl_ai.setText("<i>Thinking...</i>")
+                self.lbl_ai.setText("<i>Думаю…</i>")
                 self.lbl_ai.setStyleSheet(
                     f"color: {theme.TEXT_MUTED}; font-size: 13px; font-style: italic;"
                 )
@@ -146,8 +194,8 @@ class ResultWidget(QFrame):
     def _copy_suggestion(self):
         if self.current_suggestion_text:
             QApplication.clipboard().setText(self.current_suggestion_text)
-            self.copy_btn.setText("Copied")
-            QTimer.singleShot(1200, lambda: self.copy_btn.setText("Copy"))
+            self.copy_btn.setText("Скопировано")
+            QTimer.singleShot(1200, lambda: self.copy_btn.setText("Копировать"))
 
     def append_token(self, token: str):
         if not self.current_suggestion_text:
@@ -168,13 +216,13 @@ class ResultWidget(QFrame):
             is_cancelled and self.current_suggestion_text
         ):
             formatted = _esc(self.current_suggestion_text).replace("\n", "<br>")
-            suffix = " <i>(interrupted)</i>" if self.current_suggestion_text else ""
+            suffix = " <i>(прервано)</i>" if self.current_suggestion_text else ""
             self._set_ai_text(f"{formatted}{suffix}")
             self.lbl_ai.setStyleSheet(f"color: {theme.TEXT_WARN}; font-size: 13px;")
             return
 
         if status == SuggestionStatus.CANCELLED or is_cancelled:
-            self.lbl_ai.setText("<i>Skipped (new question)</i>")
+            self.lbl_ai.setText("<i>Пропущено (новый вопрос)</i>")
             self.lbl_ai.setStyleSheet(
                 f"color: {theme.TEXT_MUTED}; font-size: 12px; font-style: italic;"
                 f" border: 1px solid {theme.BORDER_SUBTLE};"
@@ -183,9 +231,7 @@ class ResultWidget(QFrame):
             return
 
         if status == SuggestionStatus.SKIPPED_NO_KEY:
-            self.lbl_ai.setText(
-                "<i>Suggestions disabled — set OPENROUTER_API_KEY</i>"
-            )
+            self.lbl_ai.setText("<i>Ответы отключены — задайте OPENROUTER_API_KEY</i>")
             self.lbl_ai.setStyleSheet(
                 f"color: {theme.TEXT_WARN}; font-size: 12px; font-style: italic;"
             )
@@ -193,7 +239,9 @@ class ResultWidget(QFrame):
 
         if status == SuggestionStatus.SKIPPED_NO_PROFILE:
             self.lbl_ai.setText(
-                "<i>Suggestions disabled — create a candidate profile</i>"
+                "<i>Нет материалов — добавьте файлы кнопкой «Файлы»</i>"
+                if self._lesson
+                else "<i>Ответы отключены — создайте профиль кандидата</i>"
             )
             self.lbl_ai.setStyleSheet(
                 f"color: {theme.TEXT_WARN}; font-size: 12px; font-style: italic;"
@@ -201,7 +249,7 @@ class ResultWidget(QFrame):
             return
 
         if not suggestion or status == SuggestionStatus.FAILED:
-            self.lbl_ai.setText("<i>Suggestion failed.</i>")
+            self.lbl_ai.setText("<i>Не удалось получить ответ.</i>")
             self.lbl_ai.setStyleSheet(
                 f"color: {theme.TEXT_ERROR}; font-size: 12px; font-style: italic;"
                 f" border: 1px solid rgba(232, 106, 93, 0.45);"
@@ -210,7 +258,7 @@ class ResultWidget(QFrame):
             return
 
         text = suggestion.answer_en
-        hedge = " " + theme.tag_html("hedged", theme.TEXT_WARN)
+        hedge = " " + theme.tag_html("неуверенно", theme.TEXT_WARN)
         self.current_suggestion_text = text
         formatted_text = _esc(text).replace("\n", "<br>")
         self.lbl_ai.setStyleSheet(
@@ -232,8 +280,9 @@ class ResultWidget(QFrame):
 
 
 class CopilotMainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, *, lesson_mode: bool | None = None):
         super().__init__()
+        self.lesson_mode = config.is_lesson_mode if lesson_mode is None else lesson_mode
 
         self.setWindowTitle("AI Interview Copilot")
         self.resize(460, 640)
@@ -260,19 +309,21 @@ class CopilotMainWindow(QMainWindow):
         self.title_lbl = QLabel("AI Interview Copilot")
         self.title_lbl.setStyleSheet(theme.title_style())
         brand_col.addWidget(self.title_lbl)
-        self.subtitle_lbl = QLabel("Live suggestions")
+        self.subtitle_lbl = QLabel(
+            "Урок: ответы по материалам" if self.lesson_mode else "Подсказки в реальном времени"
+        )
         self.subtitle_lbl.setStyleSheet(theme.caption_style())
         brand_col.addWidget(self.subtitle_lbl)
         self.header_layout.addLayout(brand_col)
         self.header_layout.addStretch()
 
-        self.pause_btn = QPushButton("Pause")
+        self.pause_btn = QPushButton("Пауза")
         self.pause_btn.setFixedHeight(30)
         self.pause_btn.setCursor(Qt.PointingHandCursor)
         self.pause_btn.setStyleSheet(theme.button_style())
         self.header_layout.addWidget(self.pause_btn)
 
-        self.clear_btn = QPushButton("Clear")
+        self.clear_btn = QPushButton("Очистить")
         self.clear_btn.setFixedHeight(30)
         self.clear_btn.setCursor(Qt.PointingHandCursor)
         self.clear_btn.setStyleSheet(theme.button_style())
@@ -281,7 +332,7 @@ class CopilotMainWindow(QMainWindow):
         self.close_btn = QPushButton("✕")
         self.close_btn.setFixedSize(30, 30)
         self.close_btn.setCursor(Qt.PointingHandCursor)
-        self.close_btn.setToolTip("Quit (Esc hides, Ctrl+Shift+H shows/hides)")
+        self.close_btn.setToolTip("Выход (Esc скрывает, Ctrl+Shift+H показывает/скрывает)")
         self.close_btn.setStyleSheet(theme.close_button_style())
         self.close_btn.clicked.connect(QApplication.instance().quit)
         self.header_layout.addWidget(self.close_btn)
@@ -293,18 +344,39 @@ class CopilotMainWindow(QMainWindow):
 
         profile_box = QVBoxLayout()
         profile_box.setSpacing(3)
-        profile_lbl = QLabel("PROFILE")
+        profile_lbl = QLabel("ПРОФИЛЬ")
         profile_lbl.setStyleSheet(theme.caption_style())
         profile_box.addWidget(profile_lbl)
         self.profile_combo = QComboBox()
         self.profile_combo.setMinimumWidth(120)
         self.profile_combo.setStyleSheet(theme.combo_style())
         profile_box.addWidget(self.profile_combo)
-        controls.addLayout(profile_box, 1)
+        self.profile_widget = QWidget()
+        self.profile_widget.setLayout(profile_box)
+        profile_box.setContentsMargins(0, 0, 0, 0)
+        self.profile_widget.setVisible(not self.lesson_mode)
+        controls.addWidget(self.profile_widget, 1)
+
+        # Lesson mode: the materials folder instead of a profile.
+        materials_box = QVBoxLayout()
+        materials_box.setContentsMargins(0, 0, 0, 0)
+        materials_box.setSpacing(3)
+        materials_lbl = QLabel("МАТЕРИАЛЫ")
+        materials_lbl.setStyleSheet(theme.caption_style())
+        materials_box.addWidget(materials_lbl)
+        self.materials_lbl = QLabel("загрузка…")
+        self.materials_lbl.setStyleSheet(
+            f"color: {theme.TEXT_SECONDARY}; font-size: 12px; padding: 6px 0;"
+        )
+        materials_box.addWidget(self.materials_lbl)
+        self.materials_widget = QWidget()
+        self.materials_widget.setLayout(materials_box)
+        self.materials_widget.setVisible(self.lesson_mode)
+        controls.addWidget(self.materials_widget, 1)
 
         device_box = QVBoxLayout()
         device_box.setSpacing(3)
-        device_lbl = QLabel("DEVICE")
+        device_lbl = QLabel("УСТРОЙСТВО")
         device_lbl.setStyleSheet(theme.caption_style())
         device_box.addWidget(device_lbl)
         self.device_combo = QComboBox()
@@ -318,7 +390,7 @@ class CopilotMainWindow(QMainWindow):
         settings_spacer = QLabel(" ")
         settings_spacer.setStyleSheet(theme.caption_style())
         settings_col.addWidget(settings_spacer)
-        self.settings_btn = QPushButton("Settings")
+        self.settings_btn = QPushButton("Настройки")
         self.settings_btn.setFixedHeight(30)
         self.settings_btn.setCursor(Qt.PointingHandCursor)
         self.settings_btn.setStyleSheet(theme.button_style())
@@ -328,6 +400,35 @@ class CopilotMainWindow(QMainWindow):
 
         self.main_layout.addLayout(controls)
 
+        materials_row = QHBoxLayout()
+        materials_row.setSpacing(6)
+        self.add_files_btn = QPushButton("Файлы")
+        self.add_files_btn.setToolTip("Добавить файлы .pdf, .docx, .md, .txt в материалы")
+        self.open_folder_btn = QPushButton("Папка")
+        self.open_folder_btn.setToolTip("Открыть папку материалов")
+        self.reload_btn = QPushButton("Обновить")
+        self.reload_btn.setToolTip("Перечитать папку материалов")
+        for btn in (self.add_files_btn, self.open_folder_btn, self.reload_btn):
+            btn.setFixedHeight(26)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setStyleSheet(theme.button_style())
+            materials_row.addWidget(btn)
+        materials_row.addStretch()
+        # Created here, not in the header: with Russian labels the header has no room.
+        self.answer_btn = QPushButton("Ответить")
+        self.answer_btn.setFixedHeight(26)
+        self.answer_btn.setCursor(Qt.PointingHandCursor)
+        self.answer_btn.setStyleSheet(theme.button_style(primary=True))
+        self.answer_btn.setToolTip(
+            f"Ответить на последний вопрос по материалам ({config.LESSON_HOTKEY})"
+        )
+        materials_row.addWidget(self.answer_btn)
+        self.materials_row = QWidget()
+        self.materials_row.setLayout(materials_row)
+        materials_row.setContentsMargins(0, 0, 0, 0)
+        self.materials_row.setVisible(self.lesson_mode)
+        self.main_layout.addWidget(self.materials_row)
+
         self.status_lbl = QLabel("")
         self.status_lbl.setWordWrap(True)
         self.status_lbl.setStyleSheet(theme.status_style_idle())
@@ -336,6 +437,17 @@ class CopilotMainWindow(QMainWindow):
 
         self.privacy_banner = PrivacyBanner()
         self.main_layout.addWidget(self.privacy_banner)
+
+        # Lesson mode: the last recognized phrases, so you see what the hotkey will send.
+        self.lesson_lbl = QLabel("")
+        self.lesson_lbl.setWordWrap(True)
+        self.lesson_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lesson_lbl.setStyleSheet(
+            f"color: {theme.TEXT_MUTED}; font-size: 12px; font-style: italic;"
+        )
+        self.lesson_lbl.setVisible(False)
+        self._lesson_lines: deque[str] = deque(maxlen=_LESSON_LINES_SHOWN)
+        self.main_layout.addWidget(self.lesson_lbl)
 
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
@@ -349,8 +461,11 @@ class CopilotMainWindow(QMainWindow):
         self.scroll_layout.setSpacing(0)
 
         self.empty_lbl = QLabel(
-            "Waiting for interview audio.\n"
-            "Transcripts and AI answers will appear here."
+            "Жду звук урока.\n"
+            f"Нажмите «Ответить» или {config.LESSON_HOTKEY} — ИИ ответит на последний "
+            "вопрос преподавателя по вашим материалам."
+            if self.lesson_mode
+            else "Жду звук собеседования.\nЗдесь появятся вопросы и ответы ИИ."
         )
         self.empty_lbl.setWordWrap(True)
         self.empty_lbl.setAlignment(Qt.AlignCenter)
@@ -384,11 +499,21 @@ class CopilotMainWindow(QMainWindow):
         self._hide_shortcut = QShortcut(QKeySequence("Ctrl+Shift+H"), self)
         self._hide_shortcut.activated.connect(self.toggle_visibility)
 
+        # In-window fallback for the answer hotkey (disabled once registered globally).
+        self._answer_hotkey_hwnd: int | None = None
+        self._answer_shortcut = QShortcut(QKeySequence(config.LESSON_HOTKEY), self)
+        self._answer_shortcut.activated.connect(self._request_answer)
+        self._answer_shortcut.setEnabled(self.lesson_mode)
+
         self.title_lbl.installEventFilter(self)
         self.subtitle_lbl.installEventFilter(self)
         self.status_lbl.installEventFilter(self)
 
         self.clear_btn.clicked.connect(self.clear_cards)
+        self.answer_btn.clicked.connect(self._request_answer)
+        self.add_files_btn.clicked.connect(self._add_material_files)
+        self.open_folder_btn.clicked.connect(lambda: self._call(self.on_open_materials_folder))
+        self.reload_btn.clicked.connect(lambda: self._call(self.on_reload_materials))
         self.pause_btn.clicked.connect(self._on_pause_clicked)
         self.profile_combo.currentIndexChanged.connect(self._profile_changed)
         self.device_combo.currentIndexChanged.connect(self._device_changed)
@@ -399,6 +524,10 @@ class CopilotMainWindow(QMainWindow):
         self.on_pause_toggled = None
         self.on_clear_history = None
         self.on_settings_saved = None
+        self.on_answer_requested = None
+        self.on_add_materials = None  # (list of paths)
+        self.on_open_materials_folder = None
+        self.on_reload_materials = None
 
         self._restore_geometry()
 
@@ -407,8 +536,45 @@ class CopilotMainWindow(QMainWindow):
         return bool(self._persistent_errors)
 
     def set_pipeline_ready(self, ready: bool) -> None:
-        for w in (self.pause_btn, self.profile_combo, self.device_combo):
+        for w in (
+            self.pause_btn,
+            self.profile_combo,
+            self.device_combo,
+            self.answer_btn,
+            self.add_files_btn,
+            self.reload_btn,
+        ):
             w.setEnabled(ready)
+
+    @staticmethod
+    def _call(callback) -> None:
+        if callback:
+            callback()
+
+    # --- lesson mode -------------------------------------------------------------
+
+    def _request_answer(self) -> None:
+        if self.lesson_mode and self.answer_btn.isEnabled() and self.on_answer_requested:
+            self.on_answer_requested()
+
+    def _add_material_files(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Добавить материалы",
+            "",
+            "Материалы (*.pdf *.docx *.md *.txt);;Все файлы (*)",
+        )
+        if paths and self.on_add_materials:
+            self.on_add_materials(paths)
+
+    def set_materials_summary(self, text: str, tooltip: str = "") -> None:
+        self.materials_lbl.setText(text)
+        self.materials_lbl.setToolTip(tooltip)
+
+    def append_lesson_line(self, text: str) -> None:
+        self._lesson_lines.append(text)
+        self.lesson_lbl.setText(" ".join(self._lesson_lines))
+        self.lesson_lbl.setVisible(True)
 
     def _refresh_empty_state(self) -> None:
         self.empty_lbl.setVisible(len(self._result_widgets) == 0)
@@ -434,7 +600,7 @@ class CopilotMainWindow(QMainWindow):
         # The frameless Qt.Tool window has no taskbar entry; never hide it unrecoverably.
         if not self._can_restore_hidden():
             self.set_error(
-                "Can't hide: no global hotkey or tray icon available.", transient=True
+                "Нельзя скрыть: нет глобальной клавиши и значка в трее.", transient=True
             )
             return
         self.hide()
@@ -464,25 +630,66 @@ class CopilotMainWindow(QMainWindow):
         self._hide_shortcut.setEnabled(False)
         return True
 
-    def release_global_hotkey(self) -> None:
-        if self._hotkey_hwnd is None:
-            return
+    def install_answer_hotkey(self, sequence: str | None = None) -> bool:
+        """Register the lesson-mode answer hotkey system-wide (works over Zoom/Meet).
+
+        Falls back to the in-window shortcut when it can't be registered.
+        """
+        sequence = sequence or config.LESSON_HOTKEY
+        if not self.lesson_mode:
+            return False
+        parsed = parse_hotkey(sequence)
+        if parsed is None:
+            self.set_error(f"Неверная горячая клавиша: {sequence}", transient=True)
+            return False
+        if sys.platform != "win32" or QGuiApplication.platformName() != "windows":
+            return False
+        mods, vk = parsed
         try:
-            ctypes.windll.user32.UnregisterHotKey(
-                ctypes.c_void_p(self._hotkey_hwnd), _HOTKEY_ID
+            hwnd = int(self.winId())
+            ok = ctypes.windll.user32.RegisterHotKey(
+                ctypes.c_void_p(hwnd), _ANSWER_HOTKEY_ID, mods | _MOD_NOREPEAT, vk
             )
-        except (AttributeError, OSError) as e:
-            logger.debug(f"UnregisterHotKey failed: {e}")
+        except (AttributeError, OSError, ValueError) as e:
+            logger.warning(f"Answer hotkey unavailable: {e}")
+            return False
+        if not ok:
+            logger.warning(f"Failed to register global {sequence} hotkey (already in use?)")
+            self.set_error(
+                f"{sequence} занята другой программой: работает только в окне подсказок.",
+                transient=True,
+            )
+            return False
+        self._answer_hotkey_hwnd = hwnd
+        self._answer_shortcut.setEnabled(False)
+        return True
+
+    def release_global_hotkey(self) -> None:
+        for hwnd, hotkey_id in (
+            (self._hotkey_hwnd, _HOTKEY_ID),
+            (self._answer_hotkey_hwnd, _ANSWER_HOTKEY_ID),
+        ):
+            if hwnd is None:
+                continue
+            try:
+                ctypes.windll.user32.UnregisterHotKey(ctypes.c_void_p(hwnd), hotkey_id)
+            except (AttributeError, OSError) as e:
+                logger.debug(f"UnregisterHotKey failed: {e}")
         self._hotkey_hwnd = None
+        self._answer_hotkey_hwnd = None
         self._hide_shortcut.setEnabled(True)
+        self._answer_shortcut.setEnabled(self.lesson_mode)
 
     def nativeEvent(self, event_type, message):
-        if self._hotkey_hwnd is not None:
+        if self._hotkey_hwnd is not None or self._answer_hotkey_hwnd is not None:
             from ctypes import wintypes
 
             msg = wintypes.MSG.from_address(int(message))
             if msg.message == _WM_HOTKEY and msg.wParam == _HOTKEY_ID:
                 self.toggle_visibility()
+                return True, 0
+            if msg.message == _WM_HOTKEY and msg.wParam == _ANSWER_HOTKEY_ID:
+                self._request_answer()
                 return True, 0
         return super().nativeEvent(event_type, message)
 
@@ -495,9 +702,9 @@ class CopilotMainWindow(QMainWindow):
         tray = QSystemTrayIcon(icon, self)
         tray.setToolTip("AI Interview Copilot")
         menu = QMenu(self)
-        menu.addAction("Show / Hide", self.toggle_visibility)
+        menu.addAction("Показать / скрыть", self.toggle_visibility)
         menu.addSeparator()
-        menu.addAction("Quit", QApplication.instance().quit)
+        menu.addAction("Выход", QApplication.instance().quit)
         tray.setContextMenu(menu)
         tray.activated.connect(self._on_tray_activated)
         tray.show()
@@ -581,14 +788,14 @@ class CopilotMainWindow(QMainWindow):
     def populate_devices(self, devices: list[dict], active_id: str | None):
         self.device_combo.blockSignals(True)
         self.device_combo.clear()
-        self.device_combo.addItem("Auto (default loopback)", None)
+        self.device_combo.addItem("Авто (системный loopback)", None)
         selected = 0
         for i, d in enumerate(devices):
             label = d["name"]
             if d.get("is_default"):
-                label += " (default)"
+                label += " (по умолчанию)"
             if not d.get("is_loopback"):
-                label += " [mic]"
+                label += " [микрофон]"
             self.device_combo.addItem(label, d["id"])
             if active_id and d["id"] == active_id:
                 selected = i + 1
@@ -643,7 +850,7 @@ class CopilotMainWindow(QMainWindow):
 
     def _on_pause_clicked(self):
         self._paused = not self._paused
-        self.pause_btn.setText("Resume" if self._paused else "Pause")
+        self.pause_btn.setText("Продолжить" if self._paused else "Пауза")
         self.pause_btn.setStyleSheet(
             theme.button_style(primary=self._paused)
         )
@@ -656,6 +863,9 @@ class CopilotMainWindow(QMainWindow):
             w.deleteLater()
         self._result_widgets.clear()
         self._widget_map.clear()
+        self._lesson_lines.clear()
+        self.lesson_lbl.clear()
+        self.lesson_lbl.setVisible(False)
         self._refresh_empty_state()
         if self.on_clear_history:
             self.on_clear_history()
@@ -681,7 +891,7 @@ class CopilotMainWindow(QMainWindow):
             QTimer.singleShot(10, self._scroll_to_bottom)
             return
 
-        widget = ResultWidget(result)
+        widget = ResultWidget(result, lesson=self.lesson_mode)
         self.scroll_layout.addWidget(widget)
         self._result_widgets.append(widget)
         self._widget_map[result.id] = widget
