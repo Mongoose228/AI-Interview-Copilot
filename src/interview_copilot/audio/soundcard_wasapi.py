@@ -4,7 +4,6 @@ import uuid
 import warnings
 
 import numpy as np
-import soundcard as sc
 
 from ..config import config
 from ..models import AudioChunk
@@ -13,6 +12,17 @@ from .dsp import AutoGain, NoiseGate, process_chunk_audio
 
 # Suppress harmless WASAPI discontinuity warnings
 warnings.filterwarnings("ignore", message="data discontinuity in recording", module="soundcard")
+
+
+def _soundcard():
+    """Import soundcard on first use.
+
+    On Linux it connects to PulseAudio at import time and fails without an audio
+    server (CI runners), so importing the pipeline must not import it eagerly.
+    """
+    import soundcard
+
+    return soundcard
 
 
 class SoundCardWASAPIBackend(AudioCaptureBackend):
@@ -27,6 +37,7 @@ class SoundCardWASAPIBackend(AudioCaptureBackend):
         self._agc = AutoGain(target_peak=config.DSP_TARGET_PEAK)
 
     def list_devices(self) -> list[dict]:
+        sc = _soundcard()
         mics = sc.all_microphones(include_loopback=True)
         default_speaker = sc.default_speaker()
 
@@ -67,7 +78,7 @@ class SoundCardWASAPIBackend(AudioCaptureBackend):
             self._mic = None
             self._gate.reset()
             self._agc.reset()
-            mics = sc.all_microphones(include_loopback=True)
+            mics = _soundcard().all_microphones(include_loopback=True)
             if device_id:
                 for m in mics:
                     if str(m.id) == device_id:
