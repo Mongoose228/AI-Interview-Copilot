@@ -37,10 +37,10 @@ from interview_copilot.suggestion.lesson_prompt import (
 )
 
 DEFAULT_MODELS = [
-    "google/gemma-4-31b-it:free",
-    "google/gemma-4-26b-a4b-it:free",
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
     "nvidia/nemotron-3.5-super-vl:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "google/gemma-4-31b-it:free",
+    "nvidia/nemotron-3.5-lightning:free",
 ]
 
 SAMPLE_MATERIALS = (
@@ -116,10 +116,14 @@ def _says_not_in_materials(answer: str) -> bool:
     return NOT_IN_MATERIALS.rstrip(".").lower() in answer.lower()
 
 
-async def _ask(client: AsyncOpenAI, model: str, system: str, user: str) -> dict:
+async def _ask(
+    client: AsyncOpenAI, model: str, system: str, user: str, effort: str = "none"
+) -> dict:
     started = time.monotonic()
     first_token = None
     text = ""
+    reasoning_chars = 0
+    finish_reason = None
     try:
         stream = await client.chat.completions.create(
             model=model,
@@ -127,29 +131,41 @@ async def _ask(client: AsyncOpenAI, model: str, system: str, user: str) -> dict:
             temperature=0.2,
             max_tokens=config.LESSON_MAX_LLM_TOKENS,
             stream=True,
+            # Same as the app: thinking eats the token budget and delays the answer.
+            extra_body={} if effort == "default" else {"reasoning": {"effort": effort}},
         )
         async for chunk in stream:
-            if chunk.choices and chunk.choices[0].delta.content:
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            finish_reason = choice.finish_reason or finish_reason
+            # Reasoning models stream their thinking separately (OpenRouter extension).
+            reasoning = (choice.delta.model_extra or {}).get("reasoning")
+            if reasoning:
+                reasoning_chars += len(reasoning)
+            if choice.delta.content:
                 if first_token is None:
                     first_token = time.monotonic() - started
-                text += chunk.choices[0].delta.content
+                text += choice.delta.content
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}", "total_s": time.monotonic() - started}
     return {
         "answer": text.strip(),
         "first_token_s": first_token,
         "total_s": time.monotonic() - started,
+        "finish_reason": finish_reason,
+        "reasoning_chars": reasoning_chars,
     }
 
 
 def _summary(rows: list[dict]) -> dict:
-    ok = [r for r in rows if "answer" in r]
+    ok = [r for r in rows if r.get("answer")]  # errors and empty answers fail
     answerable = [r for r in ok if r["answerable"]]
     unanswerable = [r for r in ok if not r["answerable"]]
     firsts = [r["first_token_s"] for r in ok if r.get("first_token_s") is not None]
     return {
         "requests": len(rows),
-        "errors": len(rows) - len(ok),
+        "errors_or_empty": len(rows) - len(ok),
         "answered_when_answerable": sum(
             not _says_not_in_materials(r["answer"]) for r in answerable
         ),
@@ -178,7 +194,7 @@ async def main_async(args) -> int:
         json.loads(Path(args.questions).read_text(encoding="utf-8"))
         if args.questions
         else SAMPLE_QUESTIONS
-    )
+    )[: args.limit or None]
     models = args.models or DEFAULT_MODELS
     total = len(models) * len(questions)
     print(
@@ -198,9 +214,13 @@ async def main_async(args) -> int:
                 user = build_lesson_user_prompt(
                     q["fragment"], window_s=config.LESSON_QUESTION_WINDOW_S
                 )
-                result = await _ask(client, model, system, user)
+                result = await _ask(client, model, system, user, args.reasoning)
                 rows.append({"fragment": q["fragment"], "answerable": q["answerable"], **result})
-                shown = result.get("answer") or result.get("error")
+                shown = (
+                    result.get("answer")
+                    or result.get("error")
+                    or f"(пустой ответ, finish_reason={result.get('finish_reason')})"
+                )
                 print(f"[{model}] {i}/{len(questions)}: {shown[:120]!r}")
                 await asyncio.sleep(args.delay)
             report["models"][model] = {"summary": _summary(rows), "rows": rows}
@@ -224,6 +244,12 @@ def main() -> int:
         "--delay", type=float, default=3.5, help="seconds between requests (20/min limit)"
     )
     parser.add_argument("--dry-run", action="store_true", help="only count the requests")
+    parser.add_argument("--limit", type=int, default=0, help="ask only the first N questions")
+    parser.add_argument(
+        "--reasoning",
+        default=config.LESSON_REASONING_EFFORT,
+        help="reasoning effort: none|minimal|low|medium|high|default",
+    )
     return asyncio.run(main_async(parser.parse_args()))
 
 

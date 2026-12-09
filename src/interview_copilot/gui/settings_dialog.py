@@ -68,7 +68,7 @@ class SettingsDialog(QDialog):
         self.lesson_model = QLineEdit(
             settings.get("LESSON_OPENROUTER_MODEL") or config.LESSON_OPENROUTER_MODEL
         )
-        self.lesson_model.setPlaceholderText("например, google/gemma-4-31b-it:free")
+        self.lesson_model.setPlaceholderText("например, nvidia/nemotron-3.5-super-vl:free")
         self.lesson_model.setToolTip(
             "Модель OpenRouter для режима урока. Бесплатные модели оканчиваются на :free"
         )

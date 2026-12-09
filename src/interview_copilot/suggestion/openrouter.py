@@ -240,6 +240,10 @@ class OpenRouterSuggester:
         user_prompt: str,
         stream_callback: Callable[[str], Awaitable[None]] | None,
     ) -> SuggestionResult | None:
+        extra_body: dict = {"provider": {"sort": "throughput"}}
+        effort = config.LESSON_REASONING_EFFORT if config.is_lesson_mode else "default"
+        if effort and effort != "default":
+            extra_body["reasoning"] = {"effort": effort}
         try:
             response_stream = await self._client.chat.completions.create(
                 model=self._model,
@@ -259,7 +263,7 @@ class OpenRouterSuggester:
                 temperature=0.2,
                 max_tokens=config.max_llm_tokens,
                 stream=True,
-                extra_body={"provider": {"sort": "throughput"}},
+                extra_body=extra_body,
             )
 
             full_text = ""
@@ -281,6 +285,12 @@ class OpenRouterSuggester:
                 await _close_stream(response_stream)
 
             full_text = full_text.strip()
+            if not full_text and finish_reason == "length":
+                # A reasoning model spent the whole token budget thinking.
+                raise SuggestionError(
+                    "Модель израсходовала лимит токенов на размышления и не ответила. "
+                    "Выберите другую модель или увеличьте LESSON_MAX_LLM_TOKENS."
+                )
             if not full_text:
                 return None
             if finish_reason == "length":
@@ -293,6 +303,8 @@ class OpenRouterSuggester:
 
             return SuggestionResult(answer_en=full_text)
 
+        except SuggestionError:
+            raise
         except Exception as e:
             logger.error(f"OpenRouter Suggestion failed: {e}")
             raise SuggestionError(_describe_error(e, self._model)) from e

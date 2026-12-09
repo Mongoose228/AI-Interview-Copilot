@@ -114,8 +114,13 @@ class Settings(BaseSettings):
     LESSON_HISTORY_S: float = 600.0
     # Earlier question/answer pairs of this lesson passed as context.
     LESSON_PREVIOUS_QA: int = 3
-    LESSON_OPENROUTER_MODEL: str = "google/gemma-4-31b-it:free"
+    # Chosen with scripts/compare_free_models.py (2026-12-09): all answers right, ~1 s.
+    LESSON_OPENROUTER_MODEL: str = "nvidia/nemotron-3.5-super-vl:free"
     LESSON_MAX_LLM_TOKENS: int = 500
+    # Thinking before answering (OpenRouter `reasoning.effort`): none|minimal|low|medium|
+    # high, or "default" to leave the model's own setting. Thinking tokens count against
+    # LESSON_MAX_LLM_TOKENS and delay the first word, so lesson mode turns it off.
+    LESSON_REASONING_EFFORT: str = "none"
     # Upper bound on material tokens sent with each question.
     LESSON_CONTEXT_TOKEN_BUDGET: int = 120_000
     # auto: search material chunks (BM25) only when the materials exceed the budget;

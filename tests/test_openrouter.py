@@ -205,3 +205,58 @@ async def test_answer_cut_off_by_token_limit_is_marked(monkeypatch):
     complete = _ClosableStream(["Use a lock."], finish_reason="stop")
     s, _ = _suggester_with(monkeypatch, complete)
     assert (await s.get_suggestion([_q("How?")], _profile())).answer_en == "Use a lock."
+
+
+class _ChunkStream:
+    """Stream of (content, finish_reason) chunks."""
+
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._chunks:
+            raise StopAsyncIteration
+        content, finish = self._chunks.pop(0)
+        choice = SimpleNamespace(delta=SimpleNamespace(content=content), finish_reason=finish)
+        return SimpleNamespace(choices=[choice])
+
+
+@pytest.mark.asyncio
+async def test_lesson_answers_turn_model_thinking_off(monkeypatch):
+    from interview_copilot.config import config
+
+    s, completions = _suggester_with(monkeypatch, _ChunkStream([("Відповідь.", "stop")]))
+    monkeypatch.setattr(config, "APP_MODE", "lesson")
+    monkeypatch.setattr(config, "LESSON_REASONING_EFFORT", "none")
+    result = await s.get_lesson_answer("Що таке опір?", "[Джерело: a.md]\nОпір — це…")
+    assert result.answer_en == "Відповідь."
+    assert completions.kwargs["extra_body"]["reasoning"] == {"effort": "none"}
+
+    monkeypatch.setattr(config, "LESSON_REASONING_EFFORT", "default")
+    completions.result = _ChunkStream([("Ок.", "stop")])
+    await s.get_lesson_answer("Що таке опір?", "матеріали")
+    assert "reasoning" not in completions.kwargs["extra_body"]
+
+
+@pytest.mark.asyncio
+async def test_interview_answers_leave_model_thinking_alone(monkeypatch):
+    from interview_copilot.config import config
+
+    s, completions = _suggester_with(monkeypatch, _ChunkStream([("Use a lock.", "stop")]))
+    monkeypatch.setattr(config, "APP_MODE", "interview")
+    await s.get_suggestion([_q("How to avoid races?")], _profile())
+    assert "reasoning" not in completions.kwargs["extra_body"]
+
+
+@pytest.mark.asyncio
+async def test_answer_lost_to_thinking_is_reported(monkeypatch):
+    """A reasoning model that spends max_tokens thinking returns no content."""
+    from interview_copilot.config import config
+
+    s, _ = _suggester_with(monkeypatch, _ChunkStream([(None, None), (None, "length")]))
+    monkeypatch.setattr(config, "APP_MODE", "lesson")
+    with pytest.raises(SuggestionError, match="размышления"):
+        await s.get_lesson_answer("Що таке опір?", "матеріали")

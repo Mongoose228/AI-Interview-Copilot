@@ -63,7 +63,10 @@ don't cover it, the model says «У матеріалах цього немає»
   «Файлы», open the folder with «Папка», rescan with «Обновить».
 - **Model:** `LESSON_OPENROUTER_MODEL`, a pinned free model (`…:free`). Free models allow
   20 requests/min and 50/day (1000/day after buying 10 credits); one hotkey press is one
-  request. Pick a model with `python scripts/compare_free_models.py`.
+  request. Default: `nvidia/nemotron-3.5-super-vl:free` (all answers right, ~1 s on the
+  comparison of 2026-12-09); re-check with `python scripts/compare_free_models.py`.
+  Thinking (`LESSON_REASONING_EFFORT`) is off: reasoning models otherwise spend the
+  whole token budget thinking and answer nothing.
 - **STT:** Whisper `small` (`LESSON_WHISPER_MODEL`, multilingual, downloaded on first
   start); no provisional text in this mode.
 - Materials bigger than `LESSON_CONTEXT_TOKEN_BUDGET` are searched instead of sent whole:
