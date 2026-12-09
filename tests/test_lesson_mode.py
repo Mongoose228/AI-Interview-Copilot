@@ -400,6 +400,28 @@ async def test_without_materials_the_answer_is_skipped(lesson_pipeline):
 
 
 @pytest.mark.asyncio
+async def test_presses_without_materials_are_not_previous_questions(lesson_pipeline):
+    """Pressing the hotkey before adding files must not feed empty Q&A to the model."""
+    pipeline, suggester, materials = lesson_pipeline
+    (materials / "fizyka.md").unlink()
+    pipeline._apply_materials(pipeline.materials_library.load())
+    task, out = await _start(pipeline)
+    await pipeline.transcript_queue.put(_final("Що таке опір?", ended=time.time()))
+    await _wait_for(lambda: out["lines"])
+    for n in range(1, 4):
+        pipeline.request_answer()
+        await _wait_for(lambda n=n: len(out["suggestions"]) == n)
+
+    (materials / "fizyka.md").write_text("# Тема 1\nЗакон Ома: I = U / R.", "utf-8")
+    pipeline._apply_materials(pipeline.materials_library.load())
+    pipeline.request_answer()
+    await _wait_for(lambda: getattr(suggester, "lesson_calls", None))
+    await _stop(pipeline, task)
+
+    assert suggester.lesson_calls[0][2] == []
+
+
+@pytest.mark.asyncio
 async def test_clear_empties_the_lesson_transcript(lesson_pipeline):
     from interview_copilot import texts
 

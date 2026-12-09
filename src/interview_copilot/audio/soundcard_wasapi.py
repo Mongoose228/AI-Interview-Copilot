@@ -10,9 +10,6 @@ from ..models import AudioChunk
 from .base import AudioCaptureBackend
 from .dsp import AutoGain, NoiseGate, process_chunk_audio
 
-# Suppress harmless WASAPI discontinuity warnings
-warnings.filterwarnings("ignore", message="data discontinuity in recording", module="soundcard")
-
 
 def _soundcard():
     """Import soundcard on first use.
@@ -22,6 +19,9 @@ def _soundcard():
     """
     import soundcard
 
+    # Importing soundcard installs simplefilter("always") for its warnings, so the
+    # filter for the harmless WASAPI discontinuity warnings must come after it.
+    warnings.filterwarnings("ignore", message="data discontinuity in recording")
     return soundcard
 
 

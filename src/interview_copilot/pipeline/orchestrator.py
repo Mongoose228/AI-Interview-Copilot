@@ -243,13 +243,6 @@ class TranscriptOrchestrator:
 
         question = lesson_question(lines)
         card_id = question.phrase_id
-        self._append_history(question)
-        previous = [
-            (t.text_en, p.suggested_answers.get(t.phrase_id, ""))
-            for t in p.transcript_history[-(config.LESSON_PREVIOUS_QA + 1) : -1]
-        ]
-        self._show_card(card_id, question.text_en, provisional=False)
-
         context = p.materials_context
         materials_text = context.text if context else ""
         if p.materials_index is not None:
@@ -257,6 +250,16 @@ class TranscriptOrchestrator:
             materials_text = p.materials_index.render(
                 question.text_en, config.LESSON_RETRIEVAL_TOKEN_BUDGET
             ) or texts.NOTHING_FOUND_IN_MATERIALS
+        history = p.transcript_history
+        n_previous = max(0, config.LESSON_PREVIOUS_QA)
+        previous = [
+            (t.text_en, p.suggested_answers.get(t.phrase_id, ""))
+            for t in history[max(0, len(history) - n_previous) :]
+        ]
+        if materials_text:
+            # Unanswered presses (no materials yet) are not earlier questions.
+            self._append_history(question)
+        self._show_card(card_id, question.text_en, provisional=False)
         suggester = p.suggester
 
         async def suggest(stream_callback):
