@@ -9,6 +9,9 @@ WAITING_FOR_QUESTION_END = "Жду конец фразы…"
 NOT_READY = "Ещё загружаюсь — нажмите чуть позже."
 NO_LESSON_SPEECH = "Пока нечего отправлять: за последние секунды речь не распознана."
 
+# Sent to the LLM instead of materials when the search finds no matching chunk.
+NOTHING_FOUND_IN_MATERIALS = "(Пошук у матеріалах не знайшов фрагментів на цю тему.)"
+
 # Errors (``source`` tags let one subsystem clear its error without hiding another's).
 SRC_AUDIO = "audio"
 SRC_OPENROUTER = "openrouter"

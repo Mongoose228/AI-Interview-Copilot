@@ -1,5 +1,6 @@
 import argparse
 import sys
+import time
 
 import numpy as np
 
@@ -134,13 +135,27 @@ def cmd_stt_bench(args):
     import json
     from pathlib import Path
 
-    from interview_copilot.eval.harness import DEFAULT_GOLDEN, run_harness
+    from interview_copilot.eval.harness import DEFAULT_GOLDEN, UKRAINIAN_GOLDEN, run_harness
     from interview_copilot.stt.deepgram import DeepgramEngine
     from interview_copilot.stt.groq_engine import GroqWhisperEngine
     from interview_copilot.stt.soniox import SonioxEngine
     from interview_copilot.stt.whisper_engine import WhisperEngine
 
     backend = (args.backend or config.STT_BACKEND or "whisper").lower()
+    if args.language:
+        # Engines read the language from the mode; the bench may override it.
+        object.__setattr__(config, "APP_MODE", "interview" if args.language == "en" else "lesson")
+        object.__setattr__(config, "LESSON_STT_LANGUAGE", args.language)
+    if args.golden:
+        golden = Path(args.golden)
+    elif config.stt_language == "uk":
+        golden = UKRAINIAN_GOLDEN
+    else:
+        golden = DEFAULT_GOLDEN
+
+    if backend == "whisper" and args.model:
+        _bench_whisper_models(args, golden)
+        return
     if backend == "deepgram":
         engine = DeepgramEngine()
     elif backend == "groq":
@@ -154,11 +169,56 @@ def cmd_stt_bench(args):
         print(f"STT backend '{backend}' is not available (missing key/model).")
         sys.exit(1)
 
-    golden = Path(args.golden) if args.golden else DEFAULT_GOLDEN
     report = run_harness(engine, golden_dir=golden)
-    print(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2, ensure_ascii=False))
     if args.out:
-        Path(args.out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        Path(args.out).write_text(
+            json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        print(f"Wrote {args.out}")
+
+
+def _bench_whisper_models(args, golden) -> None:
+    """Compare Whisper model sizes (``--model base,small``) on WER and speed."""
+    import json
+    from pathlib import Path
+
+    from interview_copilot.eval.harness import run_harness
+    from interview_copilot.stt.whisper_engine import WhisperEngine
+
+    reports = {}
+    for model in [m.strip() for m in args.model.split(",") if m.strip()]:
+        print(f"Loading Whisper '{model}' (downloaded on first use)...")
+        started = time.time()
+        engine = WhisperEngine(model_size=model, skip_if_unavailable=True)
+        if not engine.is_available:
+            print(f"  '{model}' is not available, skipped")
+            continue
+        load_s = time.time() - started
+        report = run_harness(engine, golden_dir=golden)
+        report["load_s"] = load_s
+        reports[model] = report
+        print(
+            f"  {model}: WER={report['mean_wer']:.3f} RTF={report['rtf']:.3f} "
+            f"load={load_s:.1f}s hallucinations={report['hallucinations']} "
+            f"missing_audio={len(report['missing_audio'])}"
+        )
+        del engine
+
+    ranking = sorted(
+        (
+            {"model": m, "mean_wer": r["mean_wer"], "rtf": r["rtf"]}
+            for m, r in reports.items()
+        ),
+        key=lambda row: (row["mean_wer"], row["rtf"]),
+    )
+    result = {"golden_dir": str(golden), "language": config.stt_language,
+              "ranking": ranking, "reports": reports}
+    print(json.dumps({"ranking": ranking}, indent=2))
+    if args.out:
+        Path(args.out).write_text(
+            json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
         print(f"Wrote {args.out}")
 
 
@@ -175,6 +235,29 @@ def cmd_stt_bakeoff(args):
     result = write_bakeoff(out, golden_dir=golden)
     print(json.dumps({"ranking": result["ranking"]}, indent=2))
     print(f"Wrote {out}")
+
+
+def cmd_materials_eval(args):
+    """Recall of the BM25 materials search for each analyzer."""
+    import json
+    from pathlib import Path
+
+    from interview_copilot.eval.retrieval import DEFAULT_RETRIEVAL_SET, compare_analyzers
+
+    materials = Path(args.materials) if args.materials else DEFAULT_RETRIEVAL_SET / "materials"
+    pairs = Path(args.pairs) if args.pairs else DEFAULT_RETRIEVAL_SET / "pairs.json"
+    results = compare_analyzers(materials, pairs, k=args.k)
+    for r in results:
+        print(
+            f"{r['analyzer']:<7} chunks={r['chunks']} recall@1={r['recall@1']:.2f} "
+            f"recall@{args.k}={r[f'recall@{args.k}']:.2f} mrr={r['mrr']:.2f} "
+            f"misses={len(r['misses'])}"
+        )
+    if args.out:
+        Path(args.out).write_text(
+            json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        print(f"Wrote {args.out}")
 
 
 def cmd_run(args):
@@ -273,6 +356,18 @@ def main():
         "--backend", type=str, default=None, help="whisper|deepgram|groq|soniox"
     )
     parser_bench.add_argument("--golden", type=str, default=None, help="Golden set dir")
+    parser_bench.add_argument(
+        "--language",
+        type=str,
+        default=None,
+        help="en|uk (uk defaults to testdata/stt_golden_uk)",
+    )
+    parser_bench.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Whisper model(s) to compare, comma-separated: base,small,large-v3-turbo",
+    )
     parser_bench.add_argument("--out", type=str, default=None, help="Write JSON report")
     parser_bench.set_defaults(func=cmd_stt_bench)
 
@@ -284,6 +379,17 @@ def main():
         "--out", type=str, default="bench_bakeoff.json", help="Write JSON report"
     )
     parser_bake.set_defaults(func=cmd_stt_bakeoff)
+
+    parser_meval = subparsers.add_parser(
+        "materials-eval", help="Recall of the lesson materials search (BM25)"
+    )
+    parser_meval.add_argument("--materials", type=str, default=None, help="Materials dir")
+    parser_meval.add_argument(
+        "--pairs", type=str, default=None, help="JSON {pairs: [{query, source, location}]}"
+    )
+    parser_meval.add_argument("--k", type=int, default=5, help="Top-k for recall")
+    parser_meval.add_argument("--out", type=str, default=None, help="Write JSON report")
+    parser_meval.set_defaults(func=cmd_materials_eval)
 
     # run command
     parser_run = subparsers.add_parser("run", help="Run the full Interview Copilot (CLI mode)")

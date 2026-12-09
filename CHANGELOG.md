@@ -9,6 +9,8 @@
 - `LESSON_OPENROUTER_MODEL` (a pinned `:free` model; `openrouter/free` picks a random free model per request) and `scripts/compare_free_models.py` to choose it on Ukrainian questions
 - Ukrainian Whisper hallucination filter and Cyrillic keyterms for `initial_prompt`
 - Clear message when the free OpenRouter limit (429) is hit, with the reset time
+- Lesson materials search: BM25 over chunks (~1400 chars, overlapping, with file/page) with a Ukrainian analyzer; used when materials exceed `LESSON_CONTEXT_TOKEN_BUDGET` (`LESSON_RETRIEVAL=auto|always|never`, `LESSON_RETRIEVAL_TOKEN_BUDGET`). `interview-copilot-cli materials-eval` measures recall on `testdata/retrieval_uk` or your own pairs
+- Ukrainian STT golden set `testdata/stt_golden_uk` (12 lesson questions recorded by voice with `scripts/golden_uk.py record`, plus generated silence/noise/hum) and `stt-bench --language uk --model base,small,…` to compare Whisper sizes by WER and real-time factor
 - System tray icon (show/hide, Quit) and system-wide Ctrl+Shift+H hotkey (works while hidden)
 - Soniox API key field in Settings
 - `LLM_MAX_WAIT_FOR_SPEECH_END_S`: upper bound on waiting for VAD speech-end before the LLM call

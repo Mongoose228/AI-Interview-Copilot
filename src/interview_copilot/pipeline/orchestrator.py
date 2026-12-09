@@ -252,6 +252,11 @@ class TranscriptOrchestrator:
 
         context = p.materials_context
         materials_text = context.text if context else ""
+        if p.materials_index is not None:
+            # Materials too big to send whole: the chunks that match the fragment.
+            materials_text = p.materials_index.render(
+                question.text_en, config.LESSON_RETRIEVAL_TOKEN_BUDGET
+            ) or texts.NOTHING_FOUND_IN_MATERIALS
         suggester = p.suggester
 
         async def suggest(stream_callback):

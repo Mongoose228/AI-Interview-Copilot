@@ -1,4 +1,4 @@
-"""Batch STT bench over testdata/stt_golden."""
+"""Batch STT bench over a golden set (testdata/stt_golden, testdata/stt_golden_uk)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ from ..stt.base import SttEngine, SttError
 from .wer import cer, term_hits, wer
 
 DEFAULT_GOLDEN = Path(__file__).resolve().parents[3] / "testdata" / "stt_golden"
+UKRAINIAN_GOLDEN = DEFAULT_GOLDEN.parent / "stt_golden_uk"
+SAMPLE_RATE = 16000
 DEFAULT_TECH_TERMS = [
     "Kubernetes",
     "PostgreSQL",
@@ -35,6 +37,7 @@ class ClipResult:
     cer: float
     latency_s: float
     audio_duration_s: float
+    rtf: float  # transcription time / audio duration (below 1 keeps up with speech)
     term_hits: dict[str, bool]
     tags: list[str]
 
@@ -57,6 +60,15 @@ def _load_wav(path: Path) -> tuple[np.ndarray, int]:
     return data, sr
 
 
+def _to_16k(data: np.ndarray, sr: int) -> np.ndarray:
+    """STT engines expect 16 kHz mono; recordings may come at 44.1/48 kHz."""
+    if sr == SAMPLE_RATE:
+        return data
+    import soxr
+
+    return soxr.resample(data, sr, SAMPLE_RATE).astype(np.float32)
+
+
 def load_manifest(golden_dir: Path) -> dict:
     manifest_path = golden_dir / "manifest.json"
     with open(manifest_path, encoding="utf-8") as f:
@@ -69,8 +81,8 @@ def run_harness(
     tech_terms: list[str] | None = None,
 ) -> dict:
     golden_dir = golden_dir or DEFAULT_GOLDEN
-    tech_terms = tech_terms or DEFAULT_TECH_TERMS
     manifest = load_manifest(golden_dir)
+    tech_terms = tech_terms or manifest.get("terms") or DEFAULT_TECH_TERMS
     results: list[ClipResult] = []
 
     for clip in manifest.get("clips", []):
@@ -79,7 +91,8 @@ def run_harness(
             logger.warning(f"[Harness] missing audio: {audio_path}")
             continue
         audio, sr = _load_wav(audio_path)
-        duration = len(audio) / float(sr) if sr else 0.0
+        audio = _to_16k(audio, sr)
+        duration = len(audio) / float(SAMPLE_RATE)
         now = time.time()
         phrase = SpeechPhrase(
             id=uuid.uuid4(),
@@ -107,6 +120,7 @@ def run_harness(
                 cer=cer(ref, hyp),
                 latency_s=latency,
                 audio_duration_s=duration,
+                rtf=latency / duration if duration else 0.0,
                 term_hits=term_hits(ref, hyp, tech_terms),
                 tags=list(clip.get("tags") or []),
             )
@@ -115,6 +129,12 @@ def run_harness(
     scored = [r for r in results if r.reference.strip()]
     mean_wer = sum(r.wer for r in scored) / len(scored) if scored else 0.0
     mean_latency = sum(r.latency_s for r in results) / len(results) if results else 0.0
+    # Real-time factor over speech clips: total STT time / total audio.
+    speech_audio = sum(r.audio_duration_s for r in scored)
+    rtf = sum(r.latency_s for r in scored) / speech_audio if speech_audio else 0.0
+    hallucinations = [
+        r.id for r in results if not r.reference.strip() and r.hypothesis.strip()
+    ]
     term_misses: dict[str, int] = {}
     for r in results:
         for term, hit in r.term_hits.items():
@@ -127,6 +147,12 @@ def run_harness(
         "scored_clip_count": len(scored),
         "mean_wer": mean_wer,
         "mean_latency_s": mean_latency,
+        "rtf": rtf,
+        # Non-speech clips (silence, noise) that produced text.
+        "hallucinations": hallucinations,
+        "missing_audio": [
+            c["id"] for c in manifest.get("clips", []) if not (golden_dir / c["audio"]).exists()
+        ],
         "term_misses": term_misses,
         "clips": [asdict(r) for r in results],
     }

@@ -25,7 +25,9 @@ def materials_summary(snapshot, context) -> tuple[str, str]:
     files = context.files_total
     thousands = max(1, round(context.total_tokens / 1000))
     label = f"{files} {_plural_files(files)} · ~{thousands} тыс. токенов"
-    if context.truncated:
+    if context.search:
+        label += " · поиск по фрагментам"
+    elif context.truncated:
         label += f" (в запросе {context.files_included})"
     lines = [f"Папка: {config_materials_dir()}"]
     lines += [f"{name}: {problem}" for name, problem in snapshot.problems]

@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import re
 
+# Ukrainian apostrophe variants (м’яч, мʼяч, м`яч) all mean the same letter boundary.
+_APOSTROPHES = re.compile(r"[’ʼ`´′‘]")
+
 
 def normalize_text(text: str) -> str:
-    text = (text or "").lower().strip()
+    text = _APOSTROPHES.sub("'", (text or "").lower().strip())
     text = re.sub(r"[^\w\s']", " ", text)
+    # An apostrophe only counts inside a word (quotes around words are punctuation).
+    text = re.sub(r"(?<!\w)'|'(?!\w)", " ", text)
     text = re.sub(r"\s+", " ", text)
     return text.strip()
 

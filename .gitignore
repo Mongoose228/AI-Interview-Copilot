@@ -45,3 +45,6 @@ dist/
 
 # Graphify generated knowledge graph (rebuild with `graphify update .`)
 graphify-out/
+
+# Materials text cache (also created when evaluating testdata)
+.cache/

@@ -66,9 +66,15 @@ don't cover it, the model says «У матеріалах цього немає»
   request. Pick a model with `python scripts/compare_free_models.py`.
 - **STT:** Whisper `small` (`LESSON_WHISPER_MODEL`, multilingual, downloaded on first
   start); no provisional text in this mode.
-- Materials bigger than `LESSON_CONTEXT_TOKEN_BUDGET` are cut (a warning says how many
-  files fit). Plan and stage 2 (BM25 search, Ukrainian golden set):
-  [docs/lesson_mode_plan.md](docs/lesson_mode_plan.md).
+- Materials bigger than `LESSON_CONTEXT_TOKEN_BUDGET` are searched instead of sent whole:
+  each question gets the best-matching chunks (BM25, ~16k tokens,
+  `LESSON_RETRIEVAL_TOKEN_BUDGET`). `LESSON_RETRIEVAL=always` searches even small
+  materials (faster answers); `never` cuts what doesn't fit.
+  Check the search on your files: `interview-copilot-cli materials-eval --materials <dir>
+  --pairs <pairs.json>` (format: [testdata/retrieval_uk/pairs.json](testdata/retrieval_uk/pairs.json)).
+- Ukrainian STT golden set: record it with `python scripts/golden_uk.py record`, then
+  `interview-copilot-cli stt-bench --language uk --model base,small`.
+  Plan: [docs/lesson_mode_plan.md](docs/lesson_mode_plan.md).
 
 ## Speech-to-text backends
 

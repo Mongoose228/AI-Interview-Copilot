@@ -10,6 +10,7 @@ of the LLM, and ``request_answer()`` (the hotkey) answers from ``self.materials`
 """
 
 import asyncio
+import dataclasses
 import threading
 import uuid
 from typing import Literal
@@ -25,6 +26,7 @@ from ..materials import (
     MaterialsSnapshot,
     render_materials,
 )
+from ..materials.search import MaterialsIndex
 from ..models import Transcript
 from ..stt.factory import build_stt_engine
 from ..stt.keyterms import build_initial_prompt, extract_keyterms
@@ -94,6 +96,8 @@ class InterviewPipeline:
             self.materials_library = MaterialsLibrary(config.MATERIALS_DIR)
         self.materials: MaterialsSnapshot | None = None
         self.materials_context: MaterialsContext | None = None
+        # BM25 index when the materials don't fit (LESSON_RETRIEVAL); else None.
+        self.materials_index: MaterialsIndex | None = None
 
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()  # set = paused
@@ -335,7 +339,7 @@ class InterviewPipeline:
         """Rescan the materials folder (off the GUI thread); safe from any thread."""
         loop = self._loop
         if loop is None or not loop.is_running():
-            self._apply_materials(self.materials_library.load())
+            self._apply_materials(*self._load_materials())
             return
 
         def schedule() -> None:
@@ -347,22 +351,34 @@ class InterviewPipeline:
 
     async def _reload_materials_async(self) -> None:
         try:
-            snapshot = await asyncio.to_thread(self.materials_library.load)
+            loaded = await asyncio.to_thread(self._load_materials)
         except Exception as e:
             logger.error(f"Failed to load materials: {e}")
             self._emit_error(f"Не удалось прочитать материалы: {e}", source=texts.SRC_MATERIALS)
             return
-        self._apply_materials(snapshot)
+        self._apply_materials(*loaded)
 
-    def _apply_materials(self, snapshot: MaterialsSnapshot) -> None:
-        context = render_materials(snapshot.files, config.LESSON_CONTEXT_TOKEN_BUDGET)
+    def _load_materials(self):
+        """Read the folder and prepare the context or search index (worker thread)."""
+        snapshot = self.materials_library.load()
+        return (snapshot, *prepare_materials(snapshot))
+
+    def _apply_materials(
+        self,
+        snapshot: MaterialsSnapshot,
+        context: MaterialsContext | None = None,
+        index: MaterialsIndex | None = None,
+    ) -> None:
+        if context is None:
+            context, index = prepare_materials(snapshot)
         self.materials = snapshot
         self.materials_context = context
+        self.materials_index = index
         # Terms from the materials help Whisper spell names and abbreviations.
         self._apply_profile_to_stt(snapshot.text[:200_000])
         if snapshot.is_empty:
             self._emit_error(texts.NO_MATERIALS, source=texts.SRC_MATERIALS)
-        elif context.truncated:
+        elif context.truncated and index is None:
             self._emit_error(
                 texts.materials_truncated(context.files_included, context.files_total),
                 source=texts.SRC_MATERIALS,
@@ -400,11 +416,11 @@ class InterviewPipeline:
 
         if config.is_lesson_mode and self.materials_library is not None:
             try:
-                snapshot = await asyncio.to_thread(self.materials_library.load)
+                loaded = await asyncio.to_thread(self._load_materials)
             except Exception as e:
                 logger.error(f"Failed to load materials: {e}")
-                snapshot = MaterialsSnapshot()
-            self._apply_materials(snapshot)
+                loaded = (MaterialsSnapshot(),)
+            self._apply_materials(*loaded)
 
         # Load profile for keyterms before capture starts.
         with self._profile_lock:
@@ -484,6 +500,27 @@ class InterviewPipeline:
 
         self.queues.clear()
         self._threads = []
+
+
+def prepare_materials(
+    snapshot: MaterialsSnapshot,
+) -> tuple[MaterialsContext, MaterialsIndex | None]:
+    """Whole materials when they fit; a BM25 index over chunks when they don't.
+
+    ``LESSON_RETRIEVAL``: ``auto`` searches only when the materials exceed
+    ``LESSON_CONTEXT_TOKEN_BUDGET``, ``always`` searches every time (faster answers),
+    ``never`` sends what fits and cuts the rest.
+    """
+    context = render_materials(snapshot.files, config.LESSON_CONTEXT_TOKEN_BUDGET)
+    mode = config.LESSON_RETRIEVAL
+    search = not snapshot.is_empty and (
+        mode == "always" or (mode == "auto" and context.truncated)
+    )
+    if not search:
+        return context, None
+    index = MaterialsIndex(snapshot.files)
+    logger.info(f"[Materials] search over {len(index)} chunks (retrieval={mode})")
+    return dataclasses.replace(context, search=True), index
 
 
 def _on_loop_thread(loop: asyncio.AbstractEventLoop) -> bool:

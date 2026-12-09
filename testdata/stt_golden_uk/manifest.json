@@ -1,0 +1,145 @@
+{
+  "version": 1,
+  "language": "uk",
+  "sample_rate": 16000,
+  "notes": "Ukrainian lesson questions. Speech clips are recorded by voice (python scripts/golden_uk.py record); silence/noise are generated (python scripts/golden_uk.py noise). Do not commit PII.",
+  "terms": [
+    "ДНК",
+    "РНК",
+    "Джоуля",
+    "Ленца",
+    "Шевченко",
+    "Ом",
+    "сортування",
+    "Київську"
+  ],
+  "clips": [
+    {
+      "id": "silence_01",
+      "audio": "silence_01.wav",
+      "reference": "",
+      "tags": [
+        "silence"
+      ]
+    },
+    {
+      "id": "noise_01",
+      "audio": "noise_01.wav",
+      "reference": "",
+      "tags": [
+        "noise"
+      ]
+    },
+    {
+      "id": "hum_01",
+      "audio": "hum_01.wav",
+      "reference": "",
+      "tags": [
+        "noise"
+      ]
+    },
+    {
+      "id": "short_q_01",
+      "audio": "short_q_01.wav",
+      "reference": "Що таке електричний опір?",
+      "tags": [
+        "short"
+      ]
+    },
+    {
+      "id": "short_q_02",
+      "audio": "short_q_02.wav",
+      "reference": "Хто відкрив закон всесвітнього тяжіння?",
+      "tags": [
+        "short",
+        "names"
+      ]
+    },
+    {
+      "id": "long_q_01",
+      "audio": "long_q_01.wav",
+      "reference": "Добре, ми розібрали послідовне з'єднання провідників. А тепер скажіть, будь ласка, як обчислити загальний опір при паралельному з'єднанні?",
+      "tags": [
+        "long"
+      ]
+    },
+    {
+      "id": "long_q_02",
+      "audio": "long_q_02.wav",
+      "reference": "Отже, на минулому занятті ми говорили про Київську Русь. Назвіть, будь ласка, рік хрещення Русі і князя, який його здійснив.",
+      "tags": [
+        "long",
+        "names"
+      ]
+    },
+    {
+      "id": "numbers_01",
+      "audio": "numbers_01.wav",
+      "reference": "У 1826 році Георг Ом встановив закон, названий його ім'ям.",
+      "tags": [
+        "numbers",
+        "names"
+      ],
+      "hint": "Читайте рік словами: «у тисяча вісімсот двадцять шостому році»."
+    },
+    {
+      "id": "apostrophe_01",
+      "audio": "apostrophe_01.wav",
+      "reference": "Сім'я з п'ятьох людей переїхала в будинок з м'якою підлогою.",
+      "tags": [
+        "apostrophe"
+      ]
+    },
+    {
+      "id": "terms_01",
+      "audio": "terms_01.wav",
+      "reference": "Поясніть різницю між ДНК і РНК та їхню роль у синтезі білка.",
+      "tags": [
+        "terms"
+      ],
+      "hint": "Абревіатури читайте по літерах: «де-ен-ка», «ер-ен-ка»."
+    },
+    {
+      "id": "terms_02",
+      "audio": "terms_02.wav",
+      "reference": "Як працює алгоритм швидкого сортування і яка його складність у найгіршому випадку?",
+      "tags": [
+        "terms"
+      ]
+    },
+    {
+      "id": "terms_03",
+      "audio": "terms_03.wav",
+      "reference": "Що визначає закон Джоуля — Ленца і в яких одиницях вимірюється кількість теплоти?",
+      "tags": [
+        "terms",
+        "names"
+      ]
+    },
+    {
+      "id": "names_01",
+      "audio": "names_01.wav",
+      "reference": "Яку роль відіграв Тарас Шевченко в українському національному відродженні?",
+      "tags": [
+        "names"
+      ]
+    },
+    {
+      "id": "fast_01",
+      "audio": "fast_01.wav",
+      "reference": "Хто може пояснити, чому при нагріванні опір металевого провідника збільшується?",
+      "tags": [
+        "fast"
+      ],
+      "hint": "Читайте швидко, як у живій розмові."
+    },
+    {
+      "id": "filler_01",
+      "audio": "filler_01.wav",
+      "reference": "Так, ну, давайте подивимось далі.",
+      "tags": [
+        "filler"
+      ]
+    }
+  ]
+}

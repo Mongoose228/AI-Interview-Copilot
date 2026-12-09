@@ -118,6 +118,11 @@ class Settings(BaseSettings):
     LESSON_MAX_LLM_TOKENS: int = 500
     # Upper bound on material tokens sent with each question.
     LESSON_CONTEXT_TOKEN_BUDGET: int = 120_000
+    # auto: search material chunks (BM25) only when the materials exceed the budget;
+    # always: search every time (smaller, faster requests); never: cut what doesn't fit.
+    LESSON_RETRIEVAL: Literal["auto", "always", "never"] = "auto"
+    # Tokens of found chunks sent with each question when searching.
+    LESSON_RETRIEVAL_TOKEN_BUDGET: int = 16_000
     LESSON_HOTKEY: str = "Ctrl+Shift+Q"
     MATERIALS_DIR: str = ""
 

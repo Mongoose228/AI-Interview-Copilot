@@ -31,6 +31,7 @@ class MaterialsContext:
     files_included: int
     files_total: int
     truncated: bool  # some materials didn't fit into the budget
+    search: bool = False  # questions get BM25-selected chunks instead of ``text``
 
 
 def render_materials(files: Sequence[MaterialFile], budget_tokens: int) -> MaterialsContext:
