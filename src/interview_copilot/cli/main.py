@@ -203,6 +203,8 @@ def _bench_whisper_models(args, golden) -> None:
             f"load={load_s:.1f}s hallucinations={report['hallucinations']} "
             f"missing_audio={len(report['missing_audio'])}"
         )
+        if report["scored_clip_count"] == 0:
+            print("  WER not measured: no speech clips recorded (scripts/golden_uk.py record)")
         del engine
 
     ranking = sorted(
