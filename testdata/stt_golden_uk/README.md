@@ -8,6 +8,8 @@ Lesson-style Ukrainian questions for `interview-copilot-cli stt-bench --language
   `python scripts/golden_uk.py record` shows each phrase, Enter starts and stops.
   Read as a teacher would; `hint` in `manifest.json` says how to read numbers and
   abbreviations. `python scripts/golden_uk.py status` lists what is missing.
+  Recordings stay local: `*.wav` is git-ignored (it is your voice); only the three
+  generated clips are committed.
 - Numbers in references are digits (Whisper writes years as digits), so a clip read as
   words still scores; the WER of `numbers_01` is noisier than the rest.
 
