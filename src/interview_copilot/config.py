@@ -116,6 +116,10 @@ class Settings(BaseSettings):
     LESSON_PREVIOUS_QA: int = 3
     # Chosen with scripts/compare_free_models.py (2026-12-09): all answers right, ~1 s.
     LESSON_OPENROUTER_MODEL: str = "nvidia/nemotron-3.5-super-vl:free"
+    # Comma-separated models OpenRouter tries in order when the main one is busy or down
+    # (OpenRouter `models` fallbacks). Account limits (50/day, 20/min) are shared by all
+    # free models, so a fallback does not help there. Empty: no fallback.
+    LESSON_FALLBACK_MODELS: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
     LESSON_MAX_LLM_TOKENS: int = 500
     # Thinking before answering (OpenRouter `reasoning.effort`): none|minimal|low|medium|
     # high, or "default" to leave the model's own setting. Thinking tokens count against
@@ -181,6 +185,14 @@ class Settings(BaseSettings):
     @property
     def llm_model(self) -> str:
         return self.LESSON_OPENROUTER_MODEL if self.is_lesson_mode else self.OPENROUTER_MODEL
+
+    @property
+    def fallback_models(self) -> list[str]:
+        """Fallback models for the current mode (lesson mode only)."""
+        if not self.is_lesson_mode:
+            return []
+        models = [m.strip() for m in self.LESSON_FALLBACK_MODELS.split(",")]
+        return [m for m in dict.fromkeys(models) if m and m != self.llm_model]
 
     @property
     def max_llm_tokens(self) -> int:

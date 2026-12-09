@@ -260,3 +260,171 @@ async def test_answer_lost_to_thinking_is_reported(monkeypatch):
     monkeypatch.setattr(config, "APP_MODE", "lesson")
     with pytest.raises(SuggestionError, match="размышления"):
         await s.get_lesson_answer("Що таке опір?", "матеріали")
+
+
+def _free_tier_429(message, limit_source, reset_in_s=3600.0, *, in_header=False):
+    """A 429 as OpenRouter returns it: the reset time sits in the error metadata."""
+    reset_ms = str(int((time.time() + reset_in_s) * 1000))
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    headers = {"X-RateLimit-Reset": reset_ms} if in_header else {}
+    body = {
+        "message": message,
+        "code": 429,
+        "metadata": {
+            "headers": {"X-RateLimit-Limit": "50", "X-RateLimit-Reset": reset_ms},
+            "limit_source": limit_source,
+        },
+    }
+    return openai.RateLimitError(
+        f"Error code: 429 - {body}",
+        response=httpx.Response(429, request=request, headers=headers),
+        body=body,
+    )
+
+
+DAILY = "Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000"
+MINUTE = "Rate limit exceeded: free-models-per-min."
+UPSTREAM = "google/gemma-4-31b-it:free is temporarily rate-limited upstream."
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (_free_tier_429(DAILY, "openrouter_free_tier_daily"), "Дневной лимит"),
+        (_free_tier_429(MINUTE, ""), "20 запросов в минуту"),
+        (_free_tier_429(UPSTREAM, ""), "перегружена у провайдера"),
+    ],
+)
+def test_rate_limit_messages_say_which_limit(error, expected):
+    from interview_copilot.suggestion.openrouter import _describe_error
+
+    message = _describe_error(error, "google/gemma-4-31b-it:free")
+    assert expected in message
+    if expected != "перегружена у провайдера":
+        assert "сброс в" in message  # read from the error metadata, not only headers
+
+
+def test_error_log_line_is_short():
+    from interview_copilot.suggestion.openrouter import _error_summary
+
+    error = _free_tier_429(DAILY, "openrouter_free_tier_daily")
+    assert _error_summary(error) == f"429 {DAILY}"
+
+
+@pytest.mark.asyncio
+async def test_after_the_daily_limit_nothing_is_sent_until_reset(monkeypatch):
+    s, completions = _suggester_with(
+        monkeypatch, _free_tier_429(DAILY, "openrouter_free_tier_daily", in_header=True)
+    )
+    with pytest.raises(SuggestionError, match="Дневной лимит"):
+        await s.get_lesson_answer("Що таке опір?", "матеріали")
+    completions.kwargs = None
+    with pytest.raises(SuggestionError, match="Дневной лимит"):
+        await s.get_lesson_answer("Що таке опір?", "матеріали")
+    assert completions.kwargs is None  # the second press did not reach OpenRouter
+
+    s._blocked_until = time.time() - 1  # the limit has reset
+    completions.result = _FakeStream(["Ом."])
+    assert (await s.get_lesson_answer("Що таке опір?", "матеріали")).answer_en == "Ом."
+
+
+@pytest.mark.asyncio
+async def test_upstream_429_does_not_block_further_requests(monkeypatch):
+    s, completions = _suggester_with(monkeypatch, _free_tier_429(UPSTREAM, ""))
+    with pytest.raises(SuggestionError):
+        await s.get_lesson_answer("Що таке опір?", "матеріали")
+    completions.kwargs = None
+    with pytest.raises(SuggestionError):
+        await s.get_lesson_answer("Що таке опір?", "матеріали")
+    assert completions.kwargs is not None
+
+
+class _ModelStream(_ChunkStream):
+    """Chunks that report which model answered, as OpenRouter streams do."""
+
+    def __init__(self, model, chunks):
+        super().__init__(chunks)
+        self._model = model
+
+    async def __anext__(self):
+        chunk = await super().__anext__()
+        chunk.model = self._model
+        return chunk
+
+
+MAIN = "nvidia/nemotron-3.5-super-vl:free"
+ULTRA = "nvidia/nemotron-3-ultra-550b-a55b:free"
+
+
+def _lesson_suggester(monkeypatch, stream, fallbacks=ULTRA):
+    from interview_copilot.config import config
+
+    monkeypatch.setattr(config, "APP_MODE", "lesson")
+    monkeypatch.setattr(config, "LESSON_OPENROUTER_MODEL", MAIN)
+    monkeypatch.setattr(config, "LESSON_FALLBACK_MODELS", fallbacks)
+    s, completions = _suggester_with(monkeypatch, stream)
+    s._model = MAIN
+    return s, completions
+
+
+def test_fallback_models_setting(monkeypatch):
+    from interview_copilot.config import config
+
+    monkeypatch.setattr(config, "APP_MODE", "lesson")
+    monkeypatch.setattr(config, "LESSON_OPENROUTER_MODEL", MAIN)
+    monkeypatch.setattr(config, "LESSON_FALLBACK_MODELS", f" {ULTRA}, {MAIN},, {ULTRA} ")
+    assert config.fallback_models == [ULTRA]  # trimmed, deduplicated, main excluded
+    monkeypatch.setattr(config, "LESSON_FALLBACK_MODELS", "")
+    assert config.fallback_models == []
+    monkeypatch.setattr(config, "LESSON_FALLBACK_MODELS", ULTRA)
+    monkeypatch.setattr(config, "APP_MODE", "interview")
+    assert config.fallback_models == []  # lesson mode only
+
+
+@pytest.mark.asyncio
+async def test_lesson_request_lists_fallbacks_after_the_main_model(monkeypatch):
+    s, completions = _lesson_suggester(
+        monkeypatch, _ModelStream(MAIN, [("Відповідь.", "stop")])
+    )
+    result = await s.get_lesson_answer("Що таке опір?", "матеріали")
+    assert completions.kwargs["model"] == MAIN
+    assert completions.kwargs["extra_body"]["models"] == [MAIN, ULTRA]
+    assert result.fallback_model is None  # the main model answered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reported",
+    [ULTRA, ULTRA.removesuffix(":free"), ULTRA.removesuffix(":free") + "-20261101"],
+)
+async def test_answer_from_a_fallback_is_marked(monkeypatch, reported):
+    s, _ = _lesson_suggester(monkeypatch, _ModelStream(reported, [("Відповідь.", "stop")]))
+    result = await s.get_lesson_answer("Що таке опір?", "матеріали")
+    assert result.fallback_model == ULTRA
+
+
+@pytest.mark.asyncio
+async def test_main_model_reported_without_free_suffix_is_not_a_fallback(monkeypatch):
+    s, _ = _lesson_suggester(
+        monkeypatch, _ModelStream("nvidia/nemotron-3.5-super-vl", [("Ок.", "stop")])
+    )
+    assert (await s.get_lesson_answer("Що?", "матеріали")).fallback_model is None
+
+
+@pytest.mark.asyncio
+async def test_paid_fallbacks_are_dropped_for_a_free_model(monkeypatch):
+    """OpenRouter bills a paid fallback; a free main model must stay free."""
+    s, completions = _lesson_suggester(
+        monkeypatch,
+        _ModelStream(MAIN, [("Ок.", "stop")]),
+        fallbacks=f"openai/gpt-5-mini, {ULTRA}",
+    )
+    await s.get_lesson_answer("Що?", "матеріали")
+    assert completions.kwargs["extra_body"]["models"] == [MAIN, ULTRA]
+
+
+@pytest.mark.asyncio
+async def test_no_models_list_without_fallbacks(monkeypatch):
+    s, completions = _lesson_suggester(monkeypatch, _ModelStream(MAIN, [("Ок.", "stop")]), "")
+    await s.get_lesson_answer("Що?", "матеріали")
+    assert "models" not in completions.kwargs["extra_body"]

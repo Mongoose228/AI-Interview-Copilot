@@ -125,3 +125,21 @@ def test_remove_provisional_card():
     assert len(window._result_widgets) == 1
     assert window._result_widgets[0].phrase_id == second_id
     assert first_id not in window._widget_map
+
+
+def test_answer_from_a_fallback_model_is_tagged():
+    from interview_copilot.models import SuggestionResult
+
+    window = CopilotMainWindow()
+    res = PipelineResult(uuid.uuid4(), "Question?", None, None, None)
+    window.add_transcript(res)
+    window.update_suggestion(
+        PipelineResult(
+            res.id, "Question?", None,
+            SuggestionResult("Відповідь.", fallback_model="nvidia/nemotron-3-ultra-550b-a55b:free"),
+            None, suggestion_status=SuggestionStatus.OK,
+        )
+    )
+    widget = window._result_widgets[0]
+    assert "резерв: nemotron-3-ultra-550b-a55b" in widget.lbl_ai.text()
+    assert "резервная" in widget.lbl_ai.toolTip()

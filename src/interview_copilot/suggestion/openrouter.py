@@ -57,6 +57,67 @@ class SuggestionError(Exception):
     """OpenRouter request failed; the message is short enough to show in the GUI."""
 
 
+def _error_body(e: Exception) -> Mapping:
+    """The ``error`` object of an OpenRouter error response, or {}."""
+    body = getattr(e, "body", None)
+    if isinstance(body, Mapping) and isinstance(body.get("error"), Mapping):
+        body = body["error"]
+    return body if isinstance(body, Mapping) else {}
+
+
+def _error_text(e: Exception) -> str:
+    """The provider's own message, without the whole JSON body."""
+    message = _error_body(e).get("message")
+    if isinstance(message, str) and message.strip():
+        return message.strip()
+    return getattr(e, "message", None) or str(e) or type(e).__name__
+
+
+def _error_summary(e: Exception) -> str:
+    """One short log line: status and the first line of the provider's message."""
+    text = _error_text(e).splitlines()[0][:200]
+    status = getattr(e, "status_code", None)
+    return f"{status} {text}" if status else f"{type(e).__name__}: {text}"
+
+
+def _rate_limit_kind(e: Exception) -> str:
+    """"day" / "minute" (OpenRouter free-tier limits), "upstream" (provider busy) or ""."""
+    body = _error_body(e)
+    metadata = body.get("metadata")
+    source = str(metadata.get("limit_source", "")) if isinstance(metadata, Mapping) else ""
+    text = _error_text(e).lower()
+    if "per-day" in text or "daily" in source:
+        return "day"
+    if "per-min" in text or "minute" in source:
+        return "minute"
+    if "upstream" in text:
+        return "upstream"
+    return ""
+
+
+def _rate_limit_reset_at(e: Exception) -> float | None:
+    """Epoch seconds from X-RateLimit-Reset (header or error metadata), if present."""
+    response = getattr(e, "response", None)
+    candidates = [getattr(response, "headers", None) or {}]
+    metadata = _error_body(e).get("metadata")
+    if isinstance(metadata, Mapping) and isinstance(metadata.get("headers"), Mapping):
+        candidates.append(metadata["headers"])
+    for headers in candidates:
+        try:
+            return int(headers.get("X-RateLimit-Reset")) / 1000
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _rate_limit_reset(e: Exception) -> str:
+    """", сброс в HH:MM" from the X-RateLimit-Reset header (epoch ms), if present."""
+    reset_at = _rate_limit_reset_at(e)
+    if reset_at is None:
+        return ""
+    return ", сброс в " + time.strftime("%H:%M", time.localtime(reset_at))
+
+
 def _describe_error(e: Exception, model: str = "") -> str:
     if isinstance(e, openai.AuthenticationError):
         return "OpenRouter отклонил API-ключ (401). Проверьте его в настройках."
@@ -64,6 +125,22 @@ def _describe_error(e: Exception, model: str = "") -> str:
         return "OpenRouter: недостаточно кредитов (402)."
     if isinstance(e, openai.RateLimitError):
         reset = _rate_limit_reset(e)
+        kind = _rate_limit_kind(e)
+        if kind == "day":
+            return (
+                "Дневной лимит бесплатных запросов OpenRouter исчерпан"
+                " (50 в день; 1000 — после покупки 10 кредитов)" + reset + "."
+            )
+        if kind == "minute":
+            return (
+                "Слишком часто: бесплатные модели OpenRouter принимают"
+                " не больше 20 запросов в минуту" + reset + "."
+            )
+        if kind == "upstream":
+            return (
+                f"Модель {model} сейчас перегружена у провайдера (429)."
+                " Повторите позже или выберите другую модель в настройках."
+            )
         if model.endswith(":free"):
             return (
                 "Исчерпан лимит бесплатных запросов OpenRouter "
@@ -75,19 +152,18 @@ def _describe_error(e: Exception, model: str = "") -> str:
     if isinstance(e, openai.APIConnectionError):
         return "Нет связи с OpenRouter (ошибка сети)."
     if isinstance(e, openai.APIStatusError):
-        return f"Ошибка OpenRouter {e.status_code}: {e.message}"
+        return f"Ошибка OpenRouter {e.status_code}: {_error_text(e)[:300]}"
     return f"Запрос к OpenRouter не удался: {e}"
 
 
-def _rate_limit_reset(e: Exception) -> str:
-    """", сброс в HH:MM" from the X-RateLimit-Reset header (epoch ms), if present."""
-    response = getattr(e, "response", None)
-    headers = getattr(response, "headers", None) or {}
-    try:
-        reset_ms = int(headers.get("X-RateLimit-Reset"))
-    except (TypeError, ValueError):
-        return ""
-    return ", сброс в " + time.strftime("%H:%M", time.localtime(reset_ms / 1000))
+def _model_key(model: str) -> str:
+    return model.strip().lower().removesuffix(":free")
+
+
+def _matches(answered_by: str, model: str) -> bool:
+    """OpenRouter may report the model without ``:free`` or with a version suffix."""
+    answered, wanted = _model_key(answered_by), _model_key(model)
+    return bool(wanted) and (answered == wanted or answered.startswith(wanted + "-"))
 
 
 class OpenRouterSuggester:
@@ -96,6 +172,10 @@ class OpenRouterSuggester:
         self._base_url = config.OPENROUTER_BASE_URL
         self._model = config.llm_model
         self._client = None
+        # After an account-wide limit (per day / per minute) nothing is sent until
+        # the reset: every press would only be rejected again.
+        self._blocked_until = 0.0
+        self._blocked_message = ""
 
         if not self._api_key:
             logger.warning(
@@ -135,7 +215,7 @@ class OpenRouterSuggester:
             await self._client.models.list()
             logger.info("OpenRouter connection pre-warmed.")
         except Exception as e:
-            logger.warning(f"OpenRouter warm-up failed (non-fatal): {e}")
+            logger.warning(f"OpenRouter warm-up failed (non-fatal): {_error_summary(e)}")
 
     def _build_system_prompt(self, profile: ProfileSnapshot) -> str:
         safe_content = sanitize_for_prompt(profile.content)
@@ -211,6 +291,7 @@ class OpenRouterSuggester:
         return SuggestionResult(
             answer_en=result.answer_en,
             has_hedging=_detect_needs_verification(result.answer_en),
+            fallback_model=result.fallback_model,
         )
 
     async def get_lesson_answer(
@@ -234,16 +315,38 @@ class OpenRouterSuggester:
             stream_callback,
         )
 
+    def _fallback_models(self) -> list[str]:
+        """Fallbacks for this request; a free main model keeps only free fallbacks."""
+        models = [m for m in config.fallback_models if m != self._model]
+        if self._model.endswith(":free"):
+            paid = [m for m in models if not m.endswith(":free")]
+            if paid:
+                # OpenRouter would bill a paid fallback: keep the request free.
+                logger.warning(f"Paid fallback models ignored for a free model: {paid}")
+            models = [m for m in models if m.endswith(":free")]
+        return models
+
+    def _fallback_used(self, answered_by: str | None, fallbacks: list[str]) -> str | None:
+        if not answered_by or not fallbacks or _matches(answered_by, self._model):
+            return None
+        return next((m for m in fallbacks if _matches(answered_by, m)), None)
+
     async def _stream_completion(
         self,
         system_prompt: str,
         user_prompt: str,
         stream_callback: Callable[[str], Awaitable[None]] | None,
     ) -> SuggestionResult | None:
+        if time.time() < self._blocked_until:
+            raise SuggestionError(self._blocked_message)
         extra_body: dict = {"provider": {"sort": "throughput"}}
         effort = config.LESSON_REASONING_EFFORT if config.is_lesson_mode else "default"
         if effort and effort != "default":
             extra_body["reasoning"] = {"effort": effort}
+        fallbacks = self._fallback_models()
+        if fallbacks:
+            # OpenRouter tries these in order if the main model is busy or down.
+            extra_body["models"] = [self._model, *fallbacks]
         try:
             response_stream = await self._client.chat.completions.create(
                 model=self._model,
@@ -268,8 +371,10 @@ class OpenRouterSuggester:
 
             full_text = ""
             finish_reason = None
+            answered_by = None
             try:
                 async for chunk in response_stream:
+                    answered_by = answered_by or getattr(chunk, "model", None)
                     if not chunk.choices:
                         continue
                     choice = chunk.choices[0]
@@ -301,10 +406,19 @@ class OpenRouterSuggester:
                     await stream_callback(_TRUNCATION_MARK)
                 full_text += _TRUNCATION_MARK
 
-            return SuggestionResult(answer_en=full_text)
+            fallback_model = self._fallback_used(answered_by, fallbacks)
+            if fallback_model:
+                logger.info(f"Answered by fallback model {fallback_model} ({answered_by})")
+            return SuggestionResult(answer_en=full_text, fallback_model=fallback_model)
 
         except SuggestionError:
             raise
         except Exception as e:
-            logger.error(f"OpenRouter Suggestion failed: {e}")
-            raise SuggestionError(_describe_error(e, self._model)) from e
+            logger.error(f"OpenRouter request failed: {_error_summary(e)}")
+            message = _describe_error(e, self._model)
+            if isinstance(e, openai.RateLimitError) and _rate_limit_kind(e) in ("day", "minute"):
+                reset_at = _rate_limit_reset_at(e)
+                if reset_at is not None and reset_at > time.time():
+                    self._blocked_until = reset_at
+                    self._blocked_message = message
+            raise SuggestionError(message) from e

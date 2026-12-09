@@ -8,7 +8,8 @@
 - Materials folder: `.md`, `.txt` (UTF-8 / cp1251), `.pdf` (text layer; scans are reported) and `.docx` (headings, tables); extracted text is cached; materials over `LESSON_CONTEXT_TOKEN_BUDGET` are cut with a warning. Buttons «Файлы» / «Папка» / «Обновить»
 - `LESSON_OPENROUTER_MODEL` (a pinned `:free` model; `openrouter/free` picks a random free model per request) and `scripts/compare_free_models.py` to choose it on Ukrainian questions
 - Ukrainian Whisper hallucination filter and Cyrillic keyterms for `initial_prompt`
-- Clear message when the free OpenRouter limit (429) is hit, with the reset time
+- `LESSON_FALLBACK_MODELS` (default `nvidia/nemotron-3-ultra-550b-a55b:free`): OpenRouter answers with it when the main lesson model is busy or down (`models` fallbacks); such answers are tagged «резерв: …». Only free fallbacks are sent with a free main model, so a request never becomes paid
+- Clear message when the free OpenRouter limit (429) is hit, with the reset time: it says which limit (50 a day, 20 a minute, or the model's provider is busy); after the daily or per-minute limit nothing is sent until the reset. OpenRouter errors are logged as one short line instead of the whole response
 - `LESSON_REASONING_EFFORT` (default `none`): lesson answers don't wait for the model to think; an empty answer cut off by thinking is reported instead of failing silently. Default lesson model `nvidia/nemotron-3.5-super-vl:free`, chosen by `scripts/compare_free_models.py`
 - Lesson materials search: BM25 over chunks (~1400 chars, overlapping, with file/page) with a Ukrainian analyzer; used when materials exceed `LESSON_CONTEXT_TOKEN_BUDGET` (`LESSON_RETRIEVAL=auto|always|never`, `LESSON_RETRIEVAL_TOKEN_BUDGET`). `interview-copilot-cli materials-eval` measures recall on `testdata/retrieval_uk` or your own pairs
 - Ukrainian STT golden set `testdata/stt_golden_uk` (12 lesson questions recorded by voice with `scripts/golden_uk.py record`, plus generated silence/noise/hum) and `stt-bench --language uk --model base,small,…` to compare Whisper sizes by WER and real-time factor
@@ -36,6 +37,8 @@
 
 ### Fixed
 
+- `data discontinuity in recording` warnings flooded the console again after soundcard became a lazy import
+- Hotkey presses while no materials were loaded went into the lesson history and would reach the model as earlier questions with empty answers
 - Clear left the question in progress in the orchestrator: a question waiting for the debounce came back as a card and still went to the LLM, and an answer being streamed kept going. Clear now runs on the event loop, drops the pending question, cancels its answer and removes its card
 - Quitting the GUI tore the pipeline down from two threads at once (the GUI thread and `start()`'s own exit). `stop()` is now idempotent and serialized, and the GUI only signals the stop (`request_stop()`)
 - Dual-channel: a whole interviewer question was dropped if the candidate's mic was active at the moment the phrase ended; a phrase is now suppressed only when the mic overlaps at least half of it, and a suppressed phrase closes the provisional card its partials opened

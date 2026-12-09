@@ -258,13 +258,25 @@ class ResultWidget(QFrame):
             return
 
         text = suggestion.answer_en
-        hedge = " " + theme.tag_html("неуверенно", theme.TEXT_WARN)
+        suffix = ""
+        if suggestion.has_hedging:
+            suffix += " " + theme.tag_html("неуверенно", theme.TEXT_WARN)
+        fallback = suggestion.fallback_model
+        if fallback:
+            # The main model was busy: say who answered (it may be slower or differ).
+            label = _esc(f"резерв: {fallback_label(fallback)}")
+            suffix += " " + theme.tag_html(label, theme.TEXT_WARN)
+        self.lbl_ai.setToolTip(
+            f"Основная модель была недоступна, ответила резервная: {fallback}"
+            if fallback
+            else ""
+        )
         self.current_suggestion_text = text
         formatted_text = _esc(text).replace("\n", "<br>")
         self.lbl_ai.setStyleSheet(
             f"color: {theme.TEXT_AI_BOLD}; font-size: 14px; font-weight: 600;"
         )
-        self._set_ai_text(formatted_text, suffix=hedge if suggestion.has_hedging else "")
+        self._set_ai_text(formatted_text, suffix=suffix)
         self.copy_btn.setVisible(bool(text))
 
     def set_translation(self, translation_ru: str):
@@ -277,6 +289,11 @@ class ResultWidget(QFrame):
             formatted = _esc(answer_ru).replace("\n", "<br>")
             self.lbl_ai_ru.setText(f"{theme.tag_html('AI RU')}&nbsp; {formatted}")
             self.lbl_ai_ru.setVisible(True)
+
+
+def fallback_label(model: str) -> str:
+    """Short model name for the card: "nvidia/x-ultra:free" -> "x-ultra"."""
+    return model.rsplit("/", 1)[-1].removesuffix(":free")
 
 
 class CopilotMainWindow(QMainWindow):

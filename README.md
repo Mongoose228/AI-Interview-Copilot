@@ -65,6 +65,10 @@ don't cover it, the model says «У матеріалах цього немає»
   20 requests/min and 50/day (1000/day after buying 10 credits); one hotkey press is one
   request. Default: `nvidia/nemotron-3.5-super-vl:free` (all answers right, ~1 s on the
   comparison of 2026-12-09); re-check with `python scripts/compare_free_models.py`.
+  If it is busy or down, OpenRouter answers with `LESSON_FALLBACK_MODELS` (default
+  `nvidia/nemotron-3-ultra-550b-a55b:free`, slower but as accurate); the card is tagged
+  «резерв: …». The daily and per-minute limits are shared by all free models, so a
+  fallback does not help there.
   Thinking (`LESSON_REASONING_EFFORT`) is off: reasoning models otherwise spend the
   whole token budget thinking and answer nothing.
 - **STT:** Whisper `small` (`LESSON_WHISPER_MODEL`, multilingual, downloaded on first

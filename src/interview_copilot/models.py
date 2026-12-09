@@ -57,6 +57,8 @@ class Transcript:
 class SuggestionResult:
     answer_en: str
     has_hedging: bool = False
+    # Set when an OpenRouter fallback model answered instead of the configured one.
+    fallback_model: str | None = None
 
 
 @dataclass(frozen=True)
