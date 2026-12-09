@@ -236,3 +236,66 @@ def test_capture_resumes_after_error_while_paused(sample_profile):
         p._stop_event.set()
         thread.join(timeout=3.0)
     assert not thread.is_alive()
+
+
+class _CountingVAD(FakeVAD):
+    def __init__(self):
+        super().__init__(available=True)
+        self.flush_calls = 0
+
+    def flush(self):
+        self.flush_calls += 1
+        return super().flush()
+
+
+def test_stop_from_another_thread_tears_down_once(fake_audio_capture, sample_profile):
+    """The GUI stops the pipeline from its own thread while start() also stops on
+    exit: teardown must run exactly once, not concurrently."""
+    vad = _CountingVAD()
+    p = InterviewPipeline(
+        audio=fake_audio_capture,
+        vad=vad,
+        stt=FakeWhisperEngine(),
+        translator=None,
+        suggester=FakeSuggester(configured=True),
+        profile_mgr=FakeProfileManager(sample_profile),
+    )
+
+    async def run_and_stop_from_thread():
+        task = asyncio.create_task(p.start())
+        await asyncio.sleep(0.3)
+        stopper = threading.Thread(target=p.stop)
+        stopper.start()
+        await asyncio.wait_for(task, timeout=5.0)
+        await asyncio.to_thread(stopper.join, 5.0)
+
+    asyncio.run(run_and_stop_from_thread())
+    p.stop()  # a later call is a no-op
+
+    assert vad.flush_calls == 1
+    assert fake_audio_capture._stopped
+    assert p._threads == []
+
+
+def test_request_stop_lets_start_finish_shutdown(fake_audio_capture, sample_profile):
+    vad = _CountingVAD()
+    p = InterviewPipeline(
+        audio=fake_audio_capture,
+        vad=vad,
+        stt=FakeWhisperEngine(),
+        translator=None,
+        suggester=FakeSuggester(configured=True),
+        profile_mgr=FakeProfileManager(sample_profile),
+    )
+
+    async def run_and_request_stop():
+        task = asyncio.create_task(p.start())
+        await asyncio.sleep(0.3)
+        await asyncio.to_thread(p.request_stop)
+        await asyncio.wait_for(task, timeout=5.0)
+
+    asyncio.run(run_and_request_stop())
+
+    assert vad.flush_calls == 1
+    assert fake_audio_capture._stopped
+    assert p._threads == []

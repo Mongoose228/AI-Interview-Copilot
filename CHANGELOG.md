@@ -26,6 +26,8 @@
 
 ### Fixed
 
+- Clear left the question in progress in the orchestrator: a question waiting for the debounce came back as a card and still went to the LLM, and an answer being streamed kept going. Clear now runs on the event loop, drops the pending question, cancels its answer and removes its card
+- Quitting the GUI tore the pipeline down from two threads at once (the GUI thread and `start()`'s own exit). `stop()` is now idempotent and serialized, and the GUI only signals the stop (`request_stop()`)
 - Dual-channel: a whole interviewer question was dropped if the candidate's mic was active at the moment the phrase ended; a phrase is now suppressed only when the mic overlaps at least half of it, and a suppressed phrase closes the provisional card its partials opened
 - Soniox backend called an endpoint that does not exist; it now uses the documented file-based REST API (upload → transcription → poll → transcript) with the `stt-async-v6` model
 - Audio retry counter was reset on every successful device open, so a device that opened but failed on read retried forever at "1/5"; it now resets only after 5 s of healthy capture

@@ -37,6 +37,7 @@ class TranscriptOrchestrator:
         self.pending: list[Transcript] = []
         self.active_card_id: uuid.UUID | None = None
         self._llm_task: asyncio.Task | None = None
+        self._llm_card_id: uuid.UUID | None = None  # card the in-flight LLM task answers
         self._debounce_task: asyncio.Task | None = None
         self._latest_partial_revisions: dict = {}
         self._first_partial_cards: set = set()
@@ -103,6 +104,28 @@ class TranscriptOrchestrator:
             p._emit_error(
                 "NLLB translation unavailable. Install with: pip install -e '.[nllb]'"
             )
+
+    def reset(self) -> None:
+        """Drop the question in progress and its answer (the user cleared the cards).
+
+        Runs on the event loop. Cards shown just before the GUI cleared its view may
+        still be queued in the GUI, so they are removed explicitly.
+        """
+        for task in (self._debounce_task, self._llm_task):
+            if task and not task.done():
+                task.cancel()
+        stale_cards = {
+            card_id
+            for card_id in (self.active_card_id, self._llm_card_id)
+            if card_id is not None
+        }
+        self.pending = []
+        self.active_card_id = None
+        self._llm_card_id = None
+        self._phrase_card_ids.clear()
+        self._first_partial_cards.clear()
+        for card_id in stale_cards:
+            self._remove_card(card_id)
 
     # --- transcript handling (event loop) --------------------------------------
 
@@ -296,6 +319,7 @@ class TranscriptOrchestrator:
 
         task = asyncio.create_task(process_transcript(p, merged, profile, history_snapshot))
         self._llm_task = task
+        self._llm_card_id = card_id
         p._background_tasks.add(task)
 
         def on_task_done(t: asyncio.Task) -> None:

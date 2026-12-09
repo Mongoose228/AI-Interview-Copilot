@@ -599,3 +599,86 @@ async def test_late_partial_of_closed_phrase_does_not_reopen_card(monkeypatch, s
     await _stop_orchestrator(pipeline, orch)
 
     assert cards == []
+
+
+@pytest.mark.asyncio
+async def test_clear_during_debounce_drops_pending_question(monkeypatch, sample_profile):
+    """Clear pressed while a question waits for the debounce: it must not come back
+    as a card or reach the LLM."""
+    monkeypatch.setattr("interview_copilot.pipeline.config.LLM_DEBOUNCE_DELAY_S", 0.2)
+    suggester = FakeSuggester(configured=True)
+    pipeline = _make_pipeline(suggester, sample_profile)
+    cards, removed = [], []
+    orch = await _start_orchestrator(
+        pipeline, transcript_callback=cards.append, transcript_remove_callback=removed.append
+    )
+
+    question = _make_transcript("What is a mutex?")
+    await pipeline.transcript_queue.put(question)
+    await _wait_for(lambda: cards)
+    await asyncio.to_thread(pipeline.clear_history)  # the GUI thread's Clear
+    await asyncio.sleep(0.4)  # well past the debounce
+    await _stop_orchestrator(pipeline, orch)
+
+    assert suggester.calls == []
+    assert removed == [question.phrase_id]
+    assert pipeline.transcript_history == []
+
+
+class _BlockingSuggester(FakeSuggester):
+    """Streams one token, then waits until cancelled."""
+
+    async def get_suggestion(self, history, profile, stream_callback=None, answers=None):
+        self.calls.append((history, profile))
+        await stream_callback("Partial")
+        await asyncio.sleep(10)
+
+
+@pytest.mark.asyncio
+async def test_clear_cancels_in_flight_answer(monkeypatch, sample_profile):
+    from interview_copilot.models import SuggestionStatus
+
+    monkeypatch.setattr("interview_copilot.pipeline.config.LLM_DEBOUNCE_DELAY_S", 0.01)
+    suggester = _BlockingSuggester(configured=True)
+    pipeline = _make_pipeline(suggester, sample_profile)
+    removed, suggestions = [], []
+    orch = await _start_orchestrator(
+        pipeline,
+        suggestion_callback=suggestions.append,
+        transcript_remove_callback=removed.append,
+    )
+
+    question = _make_transcript("What is a mutex?")
+    await pipeline.transcript_queue.put(question)
+    await _wait_for(lambda: suggester.calls)
+    await asyncio.to_thread(pipeline.clear_history)
+    await _wait_for(lambda: suggestions)
+    await _stop_orchestrator(pipeline, orch)
+
+    assert [r.suggestion_status for r in suggestions] == [SuggestionStatus.INTERRUPTED]
+    assert removed == [question.phrase_id]
+    assert pipeline.transcript_history == []
+    assert pipeline.suggested_answers == {}
+
+
+@pytest.mark.asyncio
+async def test_question_after_clear_gets_a_fresh_card(monkeypatch, sample_profile):
+    monkeypatch.setattr("interview_copilot.pipeline.config.LLM_DEBOUNCE_DELAY_S", 0.2)
+    suggester = FakeSuggester(configured=True)
+    pipeline = _make_pipeline(suggester, sample_profile)
+    cards, suggestions = [], []
+    orch = await _start_orchestrator(
+        pipeline, transcript_callback=cards.append, suggestion_callback=suggestions.append
+    )
+
+    await pipeline.transcript_queue.put(_make_transcript("Old question"))
+    await _wait_for(lambda: cards)
+    pipeline.clear_history()  # same thread as the loop: applied immediately
+    new = _make_transcript("New question")
+    await pipeline.transcript_queue.put(new)
+    await _wait_for(lambda: suggestions, attempts=100)
+    await _stop_orchestrator(pipeline, orch)
+
+    assert len(suggester.calls) == 1
+    assert [t.text_en for t in suggester.calls[0][0]] == ["New question"]
+    assert cards[-1].id == new.phrase_id

@@ -79,9 +79,14 @@ class InterviewPipeline:
         self._threads = []
         self._device_id: str | None = None
 
+        # stop() may be called from the GUI thread and from start()'s own exit.
+        self._stop_lock = threading.Lock()
+        self._stopped = False
+
         self.queues = PhraseQueues(self._stop_event)
         self.transcript_queue = None
         self._loop = None
+        self._orchestrator: TranscriptOrchestrator | None = None
 
         self._transcript_callback = None
         self._transcript_remove_callback = None
@@ -245,9 +250,24 @@ class InterviewPipeline:
             return
         self._publish_transcript(transcript)
 
-    def clear_history(self):
+    def clear_history(self) -> None:
+        """Forget the conversation and drop the question in progress; safe from any thread.
+
+        History, answers and the orchestrator's state belong to the event loop, so a
+        call from another thread (the GUI's Clear) is handed over to it.
+        """
+        loop = self._loop
+        if loop is not None and loop.is_running() and not _on_loop_thread(loop):
+            loop.call_soon_threadsafe(self._clear_history_now)
+        else:
+            self._clear_history_now()
+
+    def _clear_history_now(self) -> None:
+        if self._orchestrator is not None:
+            self._orchestrator.reset()
         self.transcript_history.clear()
         self.suggested_answers.clear()
+        self._tokens_seen.clear()
 
     # --- capture control (signals only; the capture thread acts on them) -----------
 
@@ -269,9 +289,15 @@ class InterviewPipeline:
     # --- lifecycle -------------------------------------------------------------------
 
     async def _async_orchestrator(self):
-        await TranscriptOrchestrator(self).run()
+        self._orchestrator = TranscriptOrchestrator(self)
+        try:
+            await self._orchestrator.run()
+        finally:
+            self._orchestrator = None
 
     async def start(self, device_id: str | None = None):
+        with self._stop_lock:
+            self._stopped = False
         self._stop_event.clear()
         self._pause_event.clear()
         self._loop = asyncio.get_running_loop()
@@ -304,11 +330,31 @@ class InterviewPipeline:
         finally:
             self.stop()
 
-    def stop(self):
+    def request_stop(self) -> None:
+        """Signal the workers and the orchestrator to stop without waiting for them.
+
+        ``start()`` then runs the full ``stop()`` on its own thread when the
+        orchestrator exits. Use this from threads that must not block (the GUI).
+        """
         self._stop_event.set()
         self._pause_event.clear()
         self.queues.put_sentinel()
 
+    def stop(self):
+        """Stop the workers and release audio/VAD/STT; safe from any thread.
+
+        Idempotent: ``start()`` calls it on exit too, so a stop requested from
+        another thread may race with it. A concurrent second call waits for the
+        first to finish and then returns.
+        """
+        self.request_stop()
+        with self._stop_lock:
+            if self._stopped:
+                return
+            self._shutdown()
+            self._stopped = True
+
+    def _shutdown(self) -> None:
         # The capture thread stops its own audio/stream; the calls below are a safety net.
         for t in self._threads:
             t.join(timeout=3.0)
@@ -335,3 +381,10 @@ class InterviewPipeline:
 
         self.queues.clear()
         self._threads = []
+
+
+def _on_loop_thread(loop: asyncio.AbstractEventLoop) -> bool:
+    try:
+        return asyncio.get_running_loop() is loop
+    except RuntimeError:
+        return False

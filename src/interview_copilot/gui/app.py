@@ -19,6 +19,8 @@ _ERROR_SOURCES = (
     ("DeepL translation unavailable", "deepl"),
 )
 _OPENROUTER_MISSING = "OpenRouter API key not set. Add it in Settings or .env."
+_SHUTDOWN_TIMEOUT_S = 8.0
+_LOADING_SHUTDOWN_TIMEOUT_S = 3.0
 
 
 def error_source(msg: str) -> str | None:
@@ -190,7 +192,9 @@ def start_gui(device_id: str | None = None):
         window.save_geometry()
         window.release_global_hotkey()
         if pipeline_ref:
-            pipeline_ref[0].stop()
+            # Only signal: the pipeline thread runs the full stop() as start() exits,
+            # so the two threads don't tear down audio/VAD at the same time.
+            pipeline_ref[0].request_stop()
 
     app.aboutToQuit.connect(on_quit)
 
@@ -232,7 +236,11 @@ def start_gui(device_id: str | None = None):
 
     exit_code = app.exec()
 
-    pipeline_thread.join(timeout=3.0)
+    # A running pipeline needs time to notice the stop (≤1 s) and join its workers
+    # (≤3 s each); while models are still loading there is nothing to wait for.
+    pipeline_thread.join(
+        timeout=_SHUTDOWN_TIMEOUT_S if pipeline_ref else _LOADING_SHUTDOWN_TIMEOUT_S
+    )
 
     if pipeline_thread.is_alive():
         import os
